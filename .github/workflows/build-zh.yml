@@ -18,10 +18,75 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Apply Simplified Chinese i18n patch
+      - name: Apply Simplified Chinese i18n patch (safe merge)
         run: |
-          tar -xzf pulse-i18n-zh.tar.gz -C .
-          rm -f pulse-i18n-zh.tar.gz
+          mkdir -p /tmp/zh_patch
+          tar -xzf pulse-i18n-zh.tar.gz -C /tmp/zh_patch
+          cp /tmp/zh_patch/frontend-modern/src/i18n/messages.zh.ts frontend-modern/src/i18n/messages.zh.ts
+          rm -rf /tmp/zh_patch pulse-i18n-zh.tar.gz
+
+          python3 - << 'EOF'
+          from pathlib import Path
+
+          base = Path("frontend-modern/src/i18n")
+
+          # 1. Relax type so newly added upstream keys fall back to EN cleanly
+          zh_file = base / "messages.zh.ts"
+          zh_text = zh_file.read_text(encoding="utf-8")
+          zh_text = zh_text.replace("satisfies I18nCatalog;", "satisfies Partial<I18nCatalog>;")
+          zh_file.write_text(zh_text, encoding="utf-8")
+
+          # 2. Patch locales.ts (keep upstream file intact)
+          loc_file = base / "locales.ts"
+          loc = loc_file.read_text(encoding="utf-8")
+          if "'zh'" not in loc:
+              loc = loc.replace(
+                  "export const SUPPORTED_LOCALES = ['en', 'de', 'es', 'fr'] as const;",
+                  "export const SUPPORTED_LOCALES = ['en', 'de', 'es', 'fr', 'zh'] as const;",
+              )
+              loc = loc.replace(
+                  "  fr: {\n    label: 'Français',\n    englishLabel: 'French',\n    fallbackLocale: DEFAULT_LOCALE,\n    rolloutStage: 'first-wave',\n  },\n};",
+                  "  fr: {\n    label: 'Français',\n    englishLabel: 'French',\n    fallbackLocale: DEFAULT_LOCALE,\n    rolloutStage: 'first-wave',\n  },\n  zh: {\n    label: '简体中文',\n    englishLabel: 'Simplified Chinese',\n    fallbackLocale: DEFAULT_LOCALE,\n    rolloutStage: 'first-wave',\n  },\n};",
+              )
+              loc = loc.replace(
+                  "  fr: SUPPORTED_LOCALE_REGISTRY.fr.label,\n};",
+                  "  fr: SUPPORTED_LOCALE_REGISTRY.fr.label,\n  zh: SUPPORTED_LOCALE_REGISTRY.zh.label,\n};",
+              )
+              loc = loc.replace(
+                  "  'fr-lu': 'fr',\n};",
+                  "  'fr-lu': 'fr',\n  'zh-cn': 'zh',\n  'zh-hans': 'zh',\n  'zh-sg': 'zh',\n  'zh-my': 'zh',\n};",
+              )
+              assert "zh: {" in loc and "'zh-cn': 'zh'" in loc, "Failed to patch locales.ts"
+              loc_file.write_text(loc, encoding="utf-8")
+
+          # 3. Patch catalogs.ts
+          cat_file = base / "catalogs.ts"
+          cat = cat_file.read_text(encoding="utf-8")
+          if "ZH_MESSAGE_OVERRIDES" not in cat:
+              cat = cat.replace(
+                  "import { FR_MESSAGE_OVERRIDES } from './messages.fr';",
+                  "import { FR_MESSAGE_OVERRIDES } from './messages.fr';\nimport { ZH_MESSAGE_OVERRIDES } from './messages.zh';",
+              )
+              cat = cat.replace(
+                  "  fr: {\n    ...EN_MESSAGES,\n    ...FR_MESSAGE_OVERRIDES,\n  },\n};",
+                  "  fr: {\n    ...EN_MESSAGES,\n    ...FR_MESSAGE_OVERRIDES,\n  },\n  zh: {\n    ...EN_MESSAGES,\n    ...ZH_MESSAGE_OVERRIDES,\n  },\n};",
+              )
+              assert "ZH_MESSAGE_OVERRIDES" in cat, "Failed to patch catalogs.ts"
+              cat_file.write_text(cat, encoding="utf-8")
+
+          # 4. Patch messages.ts loader (keep all upstream EN_MESSAGES keys!)
+          msg_file = base / "messages.ts"
+          msg = msg_file.read_text(encoding="utf-8")
+          if "messages.zh" not in msg:
+              msg = msg.replace(
+                  "  fr: () => import('./messages.fr').then((module) => module.FR_MESSAGE_OVERRIDES),\n} as const;",
+                  "  fr: () => import('./messages.fr').then((module) => module.FR_MESSAGE_OVERRIDES),\n  zh: () => import('./messages.zh').then((module) => module.ZH_MESSAGE_OVERRIDES),\n} as const;",
+              )
+              assert "messages.zh" in msg, "Failed to patch messages.ts"
+              msg_file.write_text(msg, encoding="utf-8")
+
+          print("Safe zh i18n patch applied successfully.")
+          EOF
 
       - name: Set lowercase image name
         id: img
