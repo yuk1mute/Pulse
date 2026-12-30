@@ -6,6 +6,7 @@ on:
     branches: [ main ]
     paths:
       - 'pulse-i18n-zh.tar.gz'
+      - '.github/workflows/build-zh.yml'
 
 permissions:
   contents: read
@@ -37,6 +38,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          target: runtime
           platforms: linux/amd64
           push: true
           tags: |
