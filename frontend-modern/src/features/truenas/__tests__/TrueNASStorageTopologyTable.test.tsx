@@ -13,9 +13,11 @@ beforeAll(() => {
 });
 
 import { AlertsAPI } from '@/api/alerts';
+import { WebSocketContext } from '@/contexts/appRuntime';
 import { useAlertsActivation } from '@/stores/alertsActivation';
 import { eventBus } from '@/stores/events';
 import type { AlertConfig } from '@/types/alerts';
+import type { Alert } from '@/types/api';
 import { temperatureStore } from '@/utils/temperature';
 
 import {
@@ -261,8 +263,8 @@ describe('TrueNASStorageTopologyTable', () => {
       (node) => node.textContent,
     );
 
-    // The reason sits in the Health cell on the row's single line. The name
-    // cell carries only the name, per the shared platform-table rhythm.
+    // The reason sits in the Health cell on the row's single line. Phones hide
+    // that cell, so the name cell carries a phone-only copy.
     expect(health?.closest('td')).toHaveClass('platform-table-phone-hidden');
     expect(visible).toEqual(['Pool archive is DEGRADED: one member of mirror-0 is faulted.', '+1']);
     expect(health?.querySelector('.sr-only')).toHaveTextContent(
@@ -272,7 +274,12 @@ describe('TrueNASStorageTopologyTable', () => {
       'title',
       'Pool archive is DEGRADED: one member of mirror-0 is faulted.\nDevice /dev/sdc has SMART test failures.',
     );
-    expect(poolRow?.querySelector('td')).not.toHaveTextContent('DEGRADED');
+    const phoneReason = poolRow?.querySelector('td .platform-table-phone-only-inline');
+    expect(phoneReason?.closest('td')).toBe(poolRow?.querySelector('td'));
+    expect(phoneReason).toHaveTextContent(
+      'Pool archive is DEGRADED: one member of mirror-0 is faulted.',
+    );
+    expect(healthyRow?.querySelector('.platform-table-phone-only-inline')).toBeNull();
     expect(healthyRow?.querySelector('[data-truenas-storage-health]')).toBeNull();
     expect(healthyRow).not.toHaveTextContent('Healthy');
   });
@@ -307,7 +314,7 @@ describe('TrueNASStorageTopologyTable', () => {
     );
     const warmRow = container.querySelector('[data-truenas-storage-resource="nvme0n1"]');
     expect(warmRow?.querySelector('[data-truenas-storage-health]')).toBeNull();
-    // Phones hide the Health cell, so the status dot carries the heat too.
+    // The status dot carries the heat too.
     expect(hotRow?.querySelector('[title="Warning"]')).not.toBeNull();
     expect(warmRow?.querySelector('[title="Online"]')).not.toBeNull();
     // The hot disk sorts ahead of its cooler sibling.
@@ -487,13 +494,78 @@ describe('TrueNASStorageTopologyTable', () => {
       // Before the alert configuration loads, the factory NVMe trigger judges.
       expect(health('nvme0')).toBe('healthy');
       expect(health('nvme1')).toBe('attention');
+      expect(screen.getByText('64.0°C')).toHaveClass('text-green-700');
+      expect(screen.getByText('72.0°C')).toHaveClass('text-red-700');
 
       await useAlertsActivation().refreshConfig();
       // The TrueNAS-wide 62C now judges nvme0, and nvme1's own 75C override
       // beats it, so the 72C disk that will never alert is not Attention.
       await waitFor(() => expect(health('nvme0')).toBe('attention'));
       expect(health('nvme1')).toBe('healthy');
+      expect(screen.getByText('64.0°C')).toHaveClass('text-red-700');
+      expect(screen.getByText('72.0°C')).toHaveClass('text-amber-700');
       expect(screen.getByRole('button', { name: /Attention/ })).toHaveTextContent('1');
+    } finally {
+      getConfig.mockRestore();
+      eventBus.emit('org_switched', 'default');
+    }
+  });
+  it('keeps disabled and retained disk temperatures uncolored', async () => {
+    const getConfig = vi.spyOn(AlertsAPI, 'getConfig').mockResolvedValue({
+      enabled: true,
+      activationState: 'active',
+      agentDefaults: { diskTemperature: { trigger: 0, clear: 0 } },
+      truenasDiskTemperatureByType: true,
+    } as unknown as AlertConfig);
+    try {
+      const resources = [
+        makeStorageResource({
+          id: 'sda-live',
+          type: 'physical_disk',
+          name: 'sda',
+          storage: undefined,
+          physicalDisk: {
+            devPath: '/dev/sda',
+            serial: 'serial-sda',
+            diskType: 'sata',
+            temperature: 66,
+          },
+        }),
+        makeStorageResource({
+          id: 'sdb-retained',
+          type: 'physical_disk',
+          name: 'sdb',
+          storage: undefined,
+          physicalDisk: {
+            devPath: '/dev/sdb',
+            serial: 'serial-sdb',
+            diskType: 'sata',
+            temperature: 69,
+            collection: {
+              temperature: { state: 'unavailable', source: 'agent', reason: 'agent silent' },
+            },
+          },
+        }),
+      ];
+      render(() => (
+        <TrueNASStorageTopologyTable
+          resources={resources}
+          scope={resources}
+          emptyIcon={<span />}
+          emptyTitle="No storage"
+          emptyDescription="No storage"
+        />
+      ));
+
+      // Before disabling config loads, the live 66°C SATA disk is red while retained 69°C is muted.
+      expect(screen.getByText('66.0°C')).toHaveClass('text-red-700');
+      expect(screen.getByText('69.0°C')).not.toHaveClass('text-red-700');
+      expect(screen.getByText('69.0°C')).not.toHaveClass('text-green-700');
+
+      await useAlertsActivation().refreshConfig();
+      await waitFor(() => expect(screen.getByText('66.0°C')).toHaveClass('text-base-content'));
+      expect(screen.getByText('66.0°C')).not.toHaveClass('text-red-700');
+      expect(screen.getByText('69.0°C')).not.toHaveClass('text-red-700');
     } finally {
       getConfig.mockRestore();
       eventBus.emit('org_switched', 'default');
@@ -600,6 +672,12 @@ describe('TrueNASStorageTopologyTable', () => {
     expect(
       row('pool-offline-stale').querySelector('[data-truenas-storage-health="offline"]'),
     ).not.toBeNull();
+    // Under the name on phones, the badge stands for the stale reason and any
+    // other reason still shows.
+    const phoneReason = (id: string) =>
+      row(id).querySelector('.platform-table-phone-only-inline [aria-hidden="true"]');
+    expect(phoneReason('pool-stale')).toBeNull();
+    expect(phoneReason('pool-offline-stale')).toHaveTextContent('Pool state OFFLINE');
     expect(row('pool-recovered').querySelector('[data-truenas-storage-stale="true"]')).toBeNull();
     expect(row('pool-recovered').querySelector('[data-truenas-storage-health]')).toBeNull();
   });
@@ -1593,6 +1671,92 @@ describe('TrueNASStorageTopologyTable', () => {
     } finally {
       eventBus.emit('org_switched', 'reset');
       vi.restoreAllMocks();
+    }
+  });
+
+  it('holds warning or critical tone on cooling TrueNAS disks with an open unacknowledged temperature alert', async () => {
+    const getConfig = vi.spyOn(AlertsAPI, 'getConfig').mockResolvedValue({
+      enabled: true,
+      activationState: 'active',
+      truenasDiskDefaults: { temperature: { trigger: 62, clear: 57 } },
+      truenasDiskTemperatureByType: true,
+    } as unknown as AlertConfig);
+    await useAlertsActivation().refreshConfig();
+
+    const makeDisk = (id: string, temperature: number) =>
+      makeStorageResource({
+        id,
+        type: 'physical_disk',
+        name: id,
+        storage: undefined,
+        physicalDisk: {
+          devPath: `/dev/${id}`,
+          serial: `serial-${id}`,
+          diskType: 'sata',
+          temperature,
+        },
+      });
+    const resources = [makeDisk('disk-warn', 54), makeDisk('disk-ack', 54)];
+    const activeAlerts: Record<string, Alert> = {
+      'alert-warn': {
+        id: 'alert-warn',
+        type: 'temperature',
+        level: 'warning',
+        resourceId: 'disk-warn',
+        resourceName: 'disk-warn',
+        node: 'truenas-main',
+        instance: 'truenas-1',
+        message: 'Disk temperature at 54°C',
+        value: 54,
+        threshold: 62,
+        startTime: '2026-12-31T00:00:00Z',
+        acknowledged: false,
+      },
+      'alert-ack': {
+        id: 'alert-ack',
+        type: 'temperature',
+        level: 'critical',
+        resourceId: 'disk-ack',
+        resourceName: 'disk-ack',
+        node: 'truenas-main',
+        instance: 'truenas-1',
+        message: 'Disk temperature at 54°C',
+        value: 54,
+        threshold: 62,
+        startTime: '2026-12-31T00:00:00Z',
+        acknowledged: true,
+      },
+    };
+    try {
+      const { container } = render(() => (
+        <WebSocketContext.Provider value={{ activeAlerts } as never}>
+          <TrueNASStorageTopologyTable
+            resources={resources}
+            scope={resources}
+            emptyIcon={<span />}
+            emptyTitle="No storage"
+            emptyDescription="No storage"
+            showToolbar={false}
+            kindFilter="disks"
+          />
+        </WebSocketContext.Provider>
+      ));
+
+      const warnRow = container.querySelector<HTMLElement>(
+        '[data-truenas-storage-resource="disk-warn"]',
+      )!;
+      const ackRow = container.querySelector<HTMLElement>(
+        '[data-truenas-storage-resource="disk-ack"]',
+      )!;
+      expect(
+        [...warnRow.querySelectorAll('span')].find((el) => el.textContent === '54.0°C'),
+      ).toHaveClass('text-amber-700');
+      expect(
+        [...ackRow.querySelectorAll('span')].find((el) => el.textContent === '54.0°C'),
+      ).toHaveClass('text-green-700');
+    } finally {
+      getConfig.mockRestore();
+      eventBus.emit('org_switched', 'reset');
     }
   });
 });

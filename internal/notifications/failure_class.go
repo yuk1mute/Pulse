@@ -353,6 +353,37 @@ func ClassifyNotificationFailureError(err error) NotificationFailureClass {
 	return ClassifyNotificationFailure(err.Error())
 }
 
+// ConnectionIssue identifies the first check for a connection failure.
+// Direct tests and the attempt log must use the underlying error, never
+// receiver text or a redacted error string.
+func (class NotificationFailureClass) ConnectionIssue(err error) string {
+	if class != NotificationFailureConnectivity {
+		return ""
+	}
+	// HTTP 408 and 421 are connection failures too. A truncated error
+	// body does not override a rejection that the server already sent.
+	if status, ok := HTTPStatusFromError(err); ok && (status < 200 || status >= 300) {
+		return ""
+	}
+	var dns *net.DNSError
+	var transport net.Error
+	switch {
+	case errors.As(err, &dns):
+		// The resolver itself might have timed out or refused the request.
+		return "dns"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "refused"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ETIMEDOUT),
+		errors.As(err, &transport) && transport.Timeout():
+		return "timeout"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
+		errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return "interrupted"
+	default:
+		return ""
+	}
+}
+
 // Retryable reports whether another delivery attempt could plausibly succeed.
 //
 // Authentication, configuration, rejection, and TLS certificate or handshake
@@ -363,9 +394,6 @@ func ClassifyNotificationFailureError(err error) NotificationFailureClass {
 // (including transient EOF/reset/timeout drops), rate limiting, and server
 // errors describe conditions that clear on their own, and an unclassified
 // failure is retried because nothing proves it will not succeed.
-//
-// This generalises to every destination type the decision webhook delivery
-// already made for HTTP 4xx in isRetryableWebhookError.
 //
 // A dead letter is not the end of the road: once the operator fixes the
 // credentials, certificate, or configuration, RetryTerminalFailures returns

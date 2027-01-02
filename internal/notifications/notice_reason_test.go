@@ -88,7 +88,7 @@ func TestGroupHeadingAndLinesSayWhichAlertsAreNotNew(t *testing.T) {
 	subject, htmlBody, text = EmailTemplateWithBranding([]*alerts.Alert{old}, true, "", EmailBranding{})
 	require.Contains(t, subject, "Reminder - Critical: ")
 	require.Contains(t, htmlBody, "Reminder: this alert is still open.")
-	require.Contains(t, text, "Reminder - CRITICAL ALERT: web1\n\nReminder: this alert is still open.\n\nResource: web1\n")
+	require.Contains(t, text, "Reminder - CRITICAL ALERT: web1\n\nReminder: this alert is still open.\n\nType: ")
 
 	appriseTitle, appriseBody, _ := buildApprisePayload([]*alerts.Alert{late}, "")
 	require.Equal(t, "Escalated - Pulse alert: web3", appriseTitle)
@@ -197,6 +197,6 @@ func TestReminderIsKnownWhileTheReceiptCannotBeSaved(t *testing.T) {
 	n.AddWebhook(hook)
 	alert := reasonAlert("cpu", "web1", "", alerts.AlertLevelWarning)
 	job := notificationDeliveryJob{Type: "webhook", WebhookConfig: &hook, Alerts: []*alerts.Alert{alert}}
-	n.keepUnsavedReceipt(alert, notificationDeliveryDestinationKey(job), "", time.Now())
+	n.keepUnsavedReceipt(alert, notificationDeliveryDestinationKey(job), "", time.Now(), "")
 	require.Equal(t, reasonReminder, n.alertsWithReason(job)[0].NotificationReason)
 }

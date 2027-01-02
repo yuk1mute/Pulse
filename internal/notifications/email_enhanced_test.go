@@ -13,11 +13,52 @@ import (
 	"net"
 	"net/mail"
 	"net/textproto"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestEmailRecipientIdentityUsesTheParsedAddress(t *testing.T) {
+	t.Parallel()
+	const bare = "ops@example.test"
+	const named = `"Duty, Ω" <ops@example.test>`
+	for _, tc := range []struct {
+		first, second, wantName string
+	}{
+		{bare, named, ""},
+		{named, bare, "Duty, Ω"},
+	} {
+		values := []string{
+			tc.first,
+			"Night <ops+backup@example.test>",
+			tc.second,
+			"Other <OPS@EXAMPLE.test>",
+			"Night <peer@example.test>",
+		}
+		to, err := resolveRecipientAddresses(values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{bare, "ops+backup@example.test", "peer@example.test"}
+		if got := envelopeRecipients(to); !slices.Equal(got, want) {
+			t.Fatalf("envelope = %q, want %q", got, want)
+		}
+		header, err := mail.ParseAddressList(formatHeaderAddresses(to))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := envelopeRecipients(header); !slices.Equal(got, want) || header[0].Name != tc.wantName {
+			t.Fatalf("unexpected To header %q for first recipient %q", formatHeaderAddresses(to), tc.first)
+		}
+	}
+
+	_, err := resolveRecipientAddresses([]string{bare, named, "invalid"})
+	if err == nil || !strings.Contains(err.Error(), "recipient 3:") {
+		t.Fatalf("missing original recipient position in %v", err)
+	}
+}
 
 func TestNewEnhancedEmailManager(t *testing.T) {
 	t.Parallel()
@@ -418,7 +459,7 @@ func TestBuildMultipartEmailMessage_EncodesMultipartBodies(t *testing.T) {
 	textBody := "Text line 1\nBcc: attacker@example.com\n.\n--pretend-boundary"
 	htmlBody := "<p>Hello</p>\nContent-Type: text/plain\n.\n--pretend-boundary"
 
-	msg, err := buildMultipartEmailMessage(addresses, "Alert Subject", htmlBody, textBody, "", time.Unix(1711711711, 1234).UTC())
+	msg, err := buildMultipartEmailMessage(addresses, "Alert Subject", htmlBody, textBody, emailMessageIdentity{}, time.Unix(1711711711, 1234).UTC())
 	if err != nil {
 		t.Fatalf("buildMultipartEmailMessage() error = %v", err)
 	}
@@ -512,7 +553,7 @@ func TestBuildMultipartEmailMessageWithAttachments_EncodesReportAttachment(t *te
 		"<p>Attached</p>",
 		"Attached",
 		[]EmailAttachment{attachment},
-		"",
+		emailMessageIdentity{},
 		time.Unix(1711711711, 1234).UTC(),
 	)
 	if err != nil {
@@ -562,7 +603,7 @@ func TestBuildMultipartEmailMessage_ThreadingHeaders(t *testing.T) {
 	}
 	threadID := alertThreadMessageID("alert-1", time.Unix(1711711711, 0).UTC())
 
-	msg, err := buildMultipartEmailMessage(addresses, "Alert", "<p>hi</p>", "hi", threadID, time.Unix(1711711711, 1234).UTC())
+	msg, err := buildMultipartEmailMessage(addresses, "Alert", "<p>hi</p>", "hi", emailMessageIdentity{threadID: threadID}, time.Unix(1711711711, 1234).UTC())
 	if err != nil {
 		t.Fatalf("buildMultipartEmailMessage() error = %v", err)
 	}
@@ -580,7 +621,7 @@ func TestBuildMultipartEmailMessage_ThreadingHeaders(t *testing.T) {
 		t.Fatalf("Message-ID must stay unique per send, got the thread ID %q", got)
 	}
 
-	plain, err := buildMultipartEmailMessage(addresses, "Alert", "<p>hi</p>", "hi", "", time.Unix(1711711711, 1234).UTC())
+	plain, err := buildMultipartEmailMessage(addresses, "Alert", "<p>hi</p>", "hi", emailMessageIdentity{}, time.Unix(1711711711, 1234).UTC())
 	if err != nil {
 		t.Fatalf("buildMultipartEmailMessage() error = %v", err)
 	}
@@ -599,7 +640,7 @@ func TestBuildMultipartEmailMessageWithAttachments_ThreadingHeaders(t *testing.T
 	threadID := alertThreadMessageID("alert-1", time.Unix(1711711711, 0).UTC())
 	attachment := EmailAttachment{Filename: "report.pdf", ContentType: "application/pdf", Data: []byte("%PDF-1.7\n")}
 
-	msg, err := buildMultipartEmailMessageWithAttachments(addresses, "Alert", "<p>hi</p>", "hi", []EmailAttachment{attachment}, threadID, time.Unix(1711711711, 1234).UTC())
+	msg, err := buildMultipartEmailMessageWithAttachments(addresses, "Alert", "<p>hi</p>", "hi", []EmailAttachment{attachment}, emailMessageIdentity{threadID: threadID}, time.Unix(1711711711, 1234).UTC())
 	if err != nil {
 		t.Fatalf("buildMultipartEmailMessageWithAttachments() error = %v", err)
 	}

@@ -104,6 +104,11 @@ func (m *Manager) applyEscalations() []escalationDiagnostic {
 			// from the explicit resume transition while incident age is preserved.
 			escalationBaseline = transition.At
 		}
+		if alert.LastEscalation == 0 && m.config.Schedule.QuietHours.Enabled {
+			if replayAt := alert.QuietHoursReplayAfter(escalationBaseline); replayAt != nil && !replayAt.After(now) {
+				escalationBaseline = *replayAt
+			}
+		}
 		for i, level := range m.config.Schedule.Escalation.Levels {
 			// Skip if we've already escalated to this level
 			if alert.LastEscalation >= i+1 {
@@ -135,17 +140,23 @@ func (m *Manager) applyEscalations() []escalationDiagnostic {
 		}
 
 		escalation := m.config.Schedule.Escalation
-		if !escalation.RepeatCritical || alert.Level != AlertLevelCritical || len(escalation.Levels) == 0 || alert.LastEscalation < len(escalation.Levels) {
+		if !escalation.RepeatCritical || NormalizeAlertLevel(alert.Level) != AlertLevelCritical || len(escalation.Levels) == 0 || alert.LastEscalation < len(escalation.Levels) {
 			continue
 		}
 		repeatEvery := time.Duration(escalation.RepeatEvery) * time.Minute
 		if repeatEvery <= 0 {
 			continue
 		}
-		lastLevel := escalation.Levels[len(escalation.Levels)-1]
-		repeatBaseline := escalationBaseline.Add(time.Duration(lastLevel.After) * time.Minute)
-		if count := len(alert.EscalationTimes); count > 0 && alert.EscalationTimes[count-1].After(repeatBaseline) {
-			repeatBaseline = alert.EscalationTimes[count-1]
+		repeatBaseline := escalationBaseline
+		if count := len(alert.EscalationTimes); count > 0 {
+			if last := alert.EscalationTimes[count-1]; last.After(repeatBaseline) {
+				repeatBaseline = last
+			}
+		} else {
+			lastLevel := escalation.Levels[len(escalation.Levels)-1]
+			if fallback := alert.StartTime.Add(time.Duration(lastLevel.After) * time.Minute); fallback.After(repeatBaseline) {
+				repeatBaseline = fallback
+			}
 		}
 		if !now.After(repeatBaseline.Add(repeatEvery)) {
 			continue
@@ -178,6 +189,9 @@ func (m *Manager) escalationSuppressedNoLock(alert *Alert, now time.Time) bool {
 	if _, snoozed := alertSnoozeUntil(alert, now); snoozed || m.suppressionWindowActiveNoLock(canonicalTrackingKeyForAlert(alert), now) {
 		return true
 	}
+	if suppressed, _ := m.shouldSuppressForQuietHoursAtNoLock(alert, now, nil); suppressed {
+		return true
+	}
 	suppressed, _ := m.operatorSuppressionForAlertNoLock(alert, now.UTC())
 	return suppressed
 }
@@ -200,7 +214,7 @@ func (m *Manager) PrepareEscalationNotification(snapshot *Alert, level int) (*Al
 	if !ok || active == nil || !active.StartTime.Equal(snapshot.StartTime) || m.escalationSuppressedNoLock(active, m.policyNow()) {
 		return nil, EscalationLevel{}, false
 	}
-	if snapshot.Reminder && (!escalation.RepeatCritical || escalation.RepeatEvery <= 0 || active.Level != AlertLevelCritical || level != len(escalation.Levels)) {
+	if snapshot.Reminder && (!escalation.RepeatCritical || escalation.RepeatEvery <= 0 || NormalizeAlertLevel(active.Level) != AlertLevelCritical || level != len(escalation.Levels)) {
 		return nil, EscalationLevel{}, false
 	}
 	target := escalation.Levels[level-1]

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/textproto"
 	"slices"
 	"strconv"
 	"strings"
@@ -964,6 +965,12 @@ func (h *NotificationHandlers) DeleteWebhook(w http.ResponseWriter, r *http.Requ
 // classifyNotificationError maps raw Go errors to user-friendly summaries.
 // Returns a user-facing message and the original error string as detail.
 func classifyNotificationError(err error) (summary, detail string) {
+	// A missing verdict after SMTP DATA is not a rejection. The mailbox
+	// may already have the message, even when the transport timed out.
+	var unconfirmed *notifications.EmailAcceptanceUnconfirmedError
+	if errors.As(err, &unconfirmed) {
+		return "Delivery unconfirmed. Check your inbox before testing again.", err.Error()
+	}
 	raw := err.Error()
 	detail = raw
 	lower := strings.ToLower(raw)
@@ -995,9 +1002,31 @@ func classifyNotificationError(err error) (summary, detail string) {
 // writeTestNotificationError writes a JSON error response for test notification failures.
 func writeTestNotificationError(w http.ResponseWriter, err error, statusCode int) {
 	summary, detail := classifyNotificationError(err)
+	failureClass := notifications.ClassifyNotificationFailureError(err)
 	resp := map[string]string{
 		"error":        summary,
-		"failureClass": string(notifications.ClassifyNotificationFailureError(err)),
+		"failureClass": string(failureClass),
+	}
+	if issue := failureClass.ConnectionIssue(err); issue != "" {
+		resp["connectionIssue"] = issue
+	}
+	if step, diagnostic := failureClass.EmailRefusal(err); step != "" {
+		resp["emailRefusal"] = step
+		// Keep the refused command and reply without the queue or test prefixes.
+		resp["error"] = diagnostic
+		detail = ""
+	}
+	var partial *notifications.EmailRecipientsRefusedError
+	if errors.As(err, &partial) {
+		resp["code"] = notifications.EmailRecipientsRefusedCode
+		resp["error"] = "The mail server accepted the test for only some recipients."
+		// Show the refused addresses once, without a stack of failure
+		// prefixes suggesting that the whole transaction failed.
+		detail = strings.Join(partial.Recipients, ", ")
+		var reply *textproto.Error
+		if errors.As(partial.Err, &reply) {
+			detail += "\n" + reply.Error()
+		}
 	}
 	if detail != "" {
 		resp["detail"] = detail
@@ -1202,18 +1231,26 @@ func (h *NotificationHandlers) GetWebhookHistory(w http.ResponseWriter, r *http.
 	}
 	history := monitor.GetNotificationManager().GetWebhookHistory()
 
-	// Redact secrets from URLs in history
+	// An error can name the address as well as the address field.
 	for i := range history {
 		history[i].WebhookURL = redactSecretsFromURL(history[i].WebhookURL)
 		if apihttp.TokenOnlyReadsSettings(r) {
 			history[i].WebhookURL = maskDestination(history[i].WebhookURL, true)
 		}
-		// Note: ResponseBody is not stored in WebhookDelivery struct
-		// Error messages are already limited in length
+		history[i].ErrorMessage = redactDeliveryError(r, history[i].ErrorMessage)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(history)
+}
+
+// redactDeliveryError removes what a caller may not see from failure text,
+// which can embed the destination URL and the credentials inside it.
+func redactDeliveryError(r *http.Request, message string) string {
+	if apihttp.TokenOnlyReadsSettings(r) {
+		return notifications.RedactWebhookDiagnosticForReader(message)
+	}
+	return notifications.RedactWebhookDiagnosticSecrets(message)
 }
 
 // redactSecretsFromURL is retained as the API package boundary for delivery
@@ -1306,6 +1343,9 @@ func (h *NotificationHandlers) TestWebhook(w http.ResponseWriter, r *http.Reques
 		}
 		result["error"] = summary
 		result["failureClass"] = string(failureClass)
+		if issue := failureClass.ConnectionIssue(err); issue != "" {
+			result["connectionIssue"] = issue
+		}
 		if detail != "" {
 			result["detail"] = detail
 		}
@@ -1441,16 +1481,8 @@ func (h *NotificationHandlers) GetDeliveryLog(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Webhook failure text can embed the destination URL, and destination URLs
-	// can embed credentials.
-	redact := notifications.RedactWebhookDiagnosticSecrets
-	if apihttp.TokenOnlyReadsSettings(r) {
-		redact = notifications.RedactWebhookDiagnosticForReader
-	}
 	for i := range entries {
-		if entries[i].ErrorMessage != "" {
-			entries[i].ErrorMessage = redact(entries[i].ErrorMessage)
-		}
+		entries[i].ErrorMessage = redactDeliveryError(r, entries[i].ErrorMessage)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

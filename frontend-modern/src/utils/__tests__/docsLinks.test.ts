@@ -180,6 +180,25 @@ describe('docsLinks', () => {
         expect(shipped).toContain(
           "Delivery failures return `400` with JSON `error`, optional `detail`, and the queue classifier's `failureClass`.",
         );
+        for (const heading of [
+          'Send Test Notification',
+          'Email, Apprise, and Webhooks',
+          'Delivery Rehearsals',
+        ]) {
+          const section = shipped.split(`### ${heading}\n`)[1]?.split('\n### ')[0];
+          expect(section).toContain('`connectionIssue`');
+        }
+        expect(shipped).toContain('Stops pending alerts and sends recovery only');
+        expect(shipped).toContain('with `failureClass: rejected` mean that only some recipients');
+        expect(shipped.match(/`some_recipients_refused`/g)).toHaveLength(2);
+        expect(shipped.match(/`emailRefusal`/g)).toHaveLength(3);
+        expect(shipped).toContain('`emailRefusal` is `sender`, `recipient` or `message`');
+        expect(shipped.replace(/\s+/g, ' ')).toContain(
+          'before the message body can include both `emailRefusal: recipient` and `failureClass: connectivity`. The retry skips the refused addresses.',
+        );
+        expect(shipped).toContain(
+          'Lists the last 100 attempts to send alerts to webhooks since Pulse started',
+        );
         // An agent must be able to tell "DNS is slow" from "not registered".
         expect(shipped.replace(/\s+/g, ' ')).toContain(
           'do not resolve within 10 seconds, the answer is HTTP `503` and nothing changes',
@@ -590,6 +609,15 @@ describe('docsLinks', () => {
       const rootDoc = readFileSync(source, 'utf8');
       const publicDoc = readFileSync(path.join(frontendRoot, 'public', 'docs', target), 'utf8');
       expect(publicDoc).toBe(rootDoc);
+      if (target === 'MSP.md') {
+        expect(publicDoc).toContain('control-plane suspension lift --tenant-id');
+        expect(publicDoc).toContain('stop updating within about 15 seconds');
+      }
+      if (target === 'WEBHOOKS.md') {
+        expect(publicDoc).toContain(
+          'Only the administrator of the Pulse service can lift a suspension.',
+        );
+      }
       if (target === 'MULTI_TENANT.md') {
         expect(publicDoc).toContain(
           'shows that member as unavailable and keeps monitoring the others',
@@ -1117,6 +1145,11 @@ describe('docsLinks', () => {
     expect(queueToolsSection(shippedAPIReference)).toBe(canonicalQueueTools);
     const compactQueueTools = canonicalQueueTools?.replace(/\s+/g, ' ');
     expect(compactQueueTools).toContain('`GET /api/notifications/delivery-log?limit=200`');
+    expect(compactQueueTools).toContain('`failureClass` set to `connectivity`');
+    expect(compactQueueTools).toContain('optional `connectionIssue`');
+    for (const issue of ['dns', 'refused', 'timeout', 'interrupted']) {
+      expect(compactQueueTools).toContain(`(\`${issue}\`)`);
+    }
     expect(compactQueueTools).toContain('Completed attempts are retained for 7 days');
     expect(compactQueueTools).toContain('dead-letter attempts are retained for 30 days');
     expect(compactQueueTools).toContain('`limit` defaults to 50 and is capped at 200');
@@ -1243,8 +1276,27 @@ describe('docsLinks', () => {
     }
   });
 
+  it('documents why a role change is refused', () => {
+    const guide = shippedGuide('API.md');
+    expect(guide).toContain('Returns `409` (`role_exists`) when the ID is already in use.');
+    expect(guide).toContain('(`unknown_role`) and changes nothing.');
+  });
+
   it('documents the mark of an install that waits for its first system', () => {
     expect(shippedGuide('API.md')).toContain('awaitingFirstSystem');
     expect(shippedGuide('API.md')).toContain('`addedPages` (object) takes `patrol` and `summary`');
+  });
+
+  it('tells providers how to update their control plane for v6.13.0', () => {
+    const notes = readFileSync(
+      path.join(repoRoot, 'docs', 'releases', 'RELEASE_NOTES_UNRELEASED.md'),
+      'utf8',
+    );
+    // Only a section that names the version is published with it.
+    const section = notes
+      .split(/^### /m)
+      .find((part) => part.startsWith('Hosting Pulse for your clients in v6.13.0\n'));
+    expect(section).toContain('/docs/MSP.md#upgrading-to-a-new-release)');
+    expect(shippedGuide('MSP.md')).toContain('\n## Upgrading to a new release\n');
   });
 });

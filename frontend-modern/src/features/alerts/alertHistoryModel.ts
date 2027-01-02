@@ -1,5 +1,6 @@
 import type { Alert } from '@/types/api';
 import type { Resource } from '@/types/resource';
+import { t } from '@/i18n';
 import {
   getAlertHistoryResolutionStatus,
   getAlertResolutionDetail,
@@ -354,6 +355,15 @@ export function getAlertHistoryRowCopy(
   };
 }
 
+// Names the host after the message wherever the Node column is not shown, by the
+// same rule as the Alerts card: nothing when the host is the alert's resource.
+export function getAlertHistoryHostText(
+  item: Pick<HistoryItem, 'node' | 'nodeDisplayName' | 'resourceName'>,
+): string | undefined {
+  const node = item.nodeDisplayName || item.node;
+  return node && node !== item.resourceName ? t('alerts.overview.nodePrefix', { node }) : undefined;
+}
+
 export function filterAlertHistoryItems(
   items: HistoryItem[],
   severityFilter: AlertSeverityFilter,
@@ -555,7 +565,7 @@ export function formatAlertHistoryGroupLabel(
   return absoluteDate;
 }
 
-export function getIncidentRowKey(alert: HistoryItem) {
+export function getIncidentRowKey(alert: Pick<HistoryItem, 'id' | 'startTime'>) {
   return `${alert.id}::${alert.startTime}`;
 }
 

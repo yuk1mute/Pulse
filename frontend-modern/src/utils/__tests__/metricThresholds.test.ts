@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DISABLED_METRIC_THRESHOLDS,
   getMetricSeverity,
   getMetricColorClass,
   getMetricColorRgba,
@@ -8,13 +9,21 @@ import {
   getPulseRelaxedGuestTrigger,
   hasPulseRelaxedGuestTag,
   resolveBackupDisplayThresholds,
+  resolveAgentSensorTemperatureThresholds,
   resolveDiskTemperatureDisplayThresholds,
   resolveMetricDisplayThresholds,
-  resolveProxmoxUsageThresholds,
   resolveTrueNASDiskTemperatureDisplayThresholds,
   METRIC_THRESHOLDS,
   type MetricType,
 } from '@/utils/metricThresholds';
+import { getWorstDiskSeverity } from '@/components/Workloads/stackedDiskBarModel';
+import {
+  hostDiskOverrideResourceId,
+  resolveGuestFilesystemDiskThresholds,
+  resolveHostFilesystemDiskThresholds,
+  resolveProxmoxFilesystemDiskThresholds,
+  resolveProxmoxUsageThresholds,
+} from '@/utils/resourceThresholds';
 import {
   FACTORY_AGENT_DEFAULTS,
   FACTORY_KUBERNETES_DEFAULTS,
@@ -202,6 +211,270 @@ describe('metricThresholds', () => {
           ids,
         )?.critical,
       ).toBe(80);
+    });
+  });
+
+  describe('per-filesystem disk thresholds', () => {
+    const limit = (trigger: number, clear = trigger - 5): HysteresisThreshold => ({
+      trigger,
+      clear,
+    });
+
+    it('builds canonical host filesystem override IDs matching backend sanitization', () => {
+      expect(hostDiskOverrideResourceId('host-1', { mountpoint: '/', device: '/dev/sda2' })).toBe(
+        'agent:host-1/disk:unknown',
+      );
+      expect(
+        hostDiskOverrideResourceId('agent:host-1', {
+          mountpoint: '/mnt/NVMe_Data',
+          device: '/dev/nvme0n1p1',
+        }),
+      ).toBe('agent:host-1/disk:mnt-nvme-data');
+      expect(hostDiskOverrideResourceId('host-1', { mountpoint: '', device: '/dev/vdb1' })).toBe(
+        'agent:host-1/disk:dev-vdb1',
+      );
+    });
+
+    it('resolves host filesystem overrides, disablement, and NVMe diskFillByType', () => {
+      const baseConfig = {
+        enabled: true,
+        hysteresisMargin: 5,
+        agentDefaults: { disk: limit(90, 85) },
+        diskFillByType: { nvme: limit(92, 87), sata: limit(90, 85), hdd: limit(85, 80) },
+        overrides: {
+          'agent:host-1/disk:boot': { disk: limit(70, 65) },
+          'agent:host-1/disk:mnt-archive': { disabled: true },
+          'agent:host-1/disk:mnt-zero': { disk: limit(0, 0) },
+        },
+      } as unknown as AlertConfig;
+
+      // Per-mount override wins over host default and NVMe diskFillByType
+      expect(
+        resolveHostFilesystemDiskThresholds(baseConfig, ['host-1'], {
+          mountpoint: '/boot',
+          device: '/dev/nvme0n1p1',
+        }),
+      ).toEqual({ warning: 65, critical: 70 });
+
+      // Explicitly disabled mount returns DISABLED_METRIC_THRESHOLDS (normal severity even at 99%)
+      const disabled = resolveHostFilesystemDiskThresholds(baseConfig, ['host-1'], {
+        mountpoint: '/mnt/archive',
+        device: '/dev/sda1',
+      });
+      expect(disabled).toEqual(DISABLED_METRIC_THRESHOLDS);
+      expect(getMetricSeverity(99, 'disk', disabled)).toBe('normal');
+
+      expect(
+        resolveHostFilesystemDiskThresholds(baseConfig, ['host-1'], {
+          mountpoint: '/mnt/zero',
+          device: '/dev/sdb1',
+        }),
+      ).toEqual(DISABLED_METRIC_THRESHOLDS);
+
+      // NVMe device without host disk override inherits diskFillByType.nvme (92/87)
+      expect(
+        resolveHostFilesystemDiskThresholds(baseConfig, ['host-1'], {
+          mountpoint: '/mnt/fast',
+          device: '/dev/nvme0n1p2',
+        }),
+      ).toEqual({ warning: 87, critical: 92 });
+
+      // Non-NVMe device falls back to host default (90/85)
+      expect(
+        resolveHostFilesystemDiskThresholds(baseConfig, ['host-1'], {
+          mountpoint: '/srv/data',
+          device: '/dev/sda2',
+        }),
+      ).toEqual({ warning: 85, critical: 90 });
+
+      // Explicit host-level disk override beats diskFillByType.nvme
+      const hostOverridden = {
+        ...baseConfig,
+        overrides: {
+          ...baseConfig.overrides,
+          'agent:host-1': { disk: limit(80, 75) },
+        },
+      } as unknown as AlertConfig;
+      expect(
+        resolveHostFilesystemDiskThresholds(hostOverridden, ['host-1'], {
+          mountpoint: '/mnt/fast',
+          device: '/dev/nvme0n1p2',
+        }),
+      ).toEqual({ warning: 75, critical: 80 });
+
+      // Disabling the host or all Machines alerts suppresses per-mount overrides too (#7984 parity).
+      for (const disabledConfig of [
+        { ...baseConfig, disableAllAgents: true },
+        { ...baseConfig, agentDefaults: { ...baseConfig.agentDefaults, disabled: true } },
+        {
+          ...baseConfig,
+          overrides: { ...baseConfig.overrides, 'agent:host-1': { disabled: true } },
+        },
+      ] as AlertConfig[]) {
+        expect(
+          resolveHostFilesystemDiskThresholds(disabledConfig, ['host-1'], {
+            mountpoint: '/boot',
+            device: '/dev/nvme0n1p1',
+          }),
+        ).toEqual(DISABLED_METRIC_THRESHOLDS);
+      }
+    });
+
+    it('resolves linked Proxmox node filesystems and hands disabled summary disk back to node policy', () => {
+      const node = {
+        id: 'pve1',
+        sources: ['agent', 'proxmox'],
+        proxmox: { sourceId: 'registry' },
+        agent: {
+          agentId: 'machine',
+          disks: [
+            { mountpoint: '/', device: '/dev/sda2', total: 100, used: 50 },
+            { mountpoint: '/mnt/nvme', device: '/dev/nvme0n1p1', total: 100, used: 90 },
+            { mountpoint: '/mnt/archive', device: '/dev/sdb1', total: 100, used: 96 },
+          ],
+        },
+      } as unknown as Resource;
+      const config = {
+        enabled: true,
+        hysteresisMargin: 5,
+        nodeDefaults: { disk: limit(80, 75) },
+        agentDefaults: { disk: limit(88, 83) },
+        diskFillByType: { nvme: limit(92, 87) },
+        overrides: {
+          registry: { disk: limit(95, 90) },
+          'agent:machine/disk:unknown': { disabled: true },
+          'agent:machine/disk:mnt-archive': { disabled: true },
+        },
+      } as unknown as AlertConfig;
+
+      // Disabling the summary disk (/) hands evaluation back to CheckNode (registry override 95/90)
+      expect(
+        resolveProxmoxFilesystemDiskThresholds(config, node, ['machine', 'registry'], {
+          mountpoint: '/',
+          device: '/dev/sda2',
+        }),
+      ).toEqual({ warning: 90, critical: 95 });
+
+      // Disabling a non-summary mount (/mnt/archive) stays disabled (CheckNode never checks it)
+      expect(
+        resolveProxmoxFilesystemDiskThresholds(config, node, ['machine', 'registry'], {
+          mountpoint: '/mnt/archive',
+          device: '/dev/sdb1',
+        }),
+      ).toEqual(DISABLED_METRIC_THRESHOLDS);
+
+      // Without a Machine override, linked node disk override (95/90) applies over diskFillByType
+      expect(
+        resolveProxmoxFilesystemDiskThresholds(config, node, ['machine', 'registry'], {
+          mountpoint: '/mnt/nvme',
+          device: '/dev/nvme0n1p1',
+        }),
+      ).toEqual({ warning: 90, critical: 95 });
+
+      // Without any node or machine disk override, NVMe diskFillByType (92/87) applies
+      const noHostOverride = {
+        ...config,
+        overrides: { 'agent:machine/disk:mnt-archive': { disabled: true } },
+      } as unknown as AlertConfig;
+      expect(
+        resolveProxmoxFilesystemDiskThresholds(noHostOverride, node, ['machine', 'registry'], {
+          mountpoint: '/mnt/nvme',
+          device: '/dev/nvme0n1p1',
+        }),
+      ).toEqual({ warning: 87, critical: 92 });
+    });
+
+    it('resolves guest filesystem overrides ahead of guest defaults and pulse-relaxed', () => {
+      const guest = { id: 'pve1:node1:108', instance: 'pve1', node: 'node1', vmid: 108 };
+      const config = {
+        enabled: true,
+        hysteresisMargin: 5,
+        guestDefaults: { disk: limit(90, 85) },
+        overrides: {
+          'guest-disk:guest:pve1:108/disk:boot-dev-vda1': { disk: limit(70, 65) },
+          'guest-disk:guest:pve1:108/disk:mnt-media-dev-vdb1': { disabled: true },
+        },
+      } as unknown as AlertConfig;
+
+      // Per-filesystem override beats pulse-relaxed
+      expect(
+        resolveGuestFilesystemDiskThresholds(
+          config,
+          guest,
+          { mountpoint: '/boot', device: '/dev/vda1' },
+          ['pulse-relaxed'],
+        ),
+      ).toEqual({ warning: 65, critical: 70 });
+
+      // Disabled guest filesystem returns DISABLED_METRIC_THRESHOLDS
+      expect(
+        resolveGuestFilesystemDiskThresholds(
+          config,
+          guest,
+          { mountpoint: '/mnt/media', device: '/dev/vdb1' },
+          ['pulse-relaxed'],
+        ),
+      ).toEqual(DISABLED_METRIC_THRESHOLDS);
+
+      // Unoverridden filesystem falls back to guest policy including pulse-relaxed (95/85)
+      expect(
+        resolveGuestFilesystemDiskThresholds(
+          config,
+          guest,
+          { mountpoint: '/', device: '/dev/vda2' },
+          ['pulse-relaxed'],
+        ),
+      ).toEqual({ warning: 85, critical: 95 });
+
+      // Global, family-default, or guest-level disablement disables all guest filesystems,
+      // beating per-filesystem overrides just as CheckGuest exits early.
+      const bootDisk = { mountpoint: '/boot', device: '/dev/vda1' };
+      const allDisabled = resolveGuestFilesystemDiskThresholds(
+        { ...config, disableAllGuests: true },
+        guest,
+        bootDisk,
+      );
+      expect(allDisabled).toEqual(DISABLED_METRIC_THRESHOLDS);
+      expect(getMetricSeverity(99, 'disk', allDisabled)).toBe('normal');
+
+      expect(
+        resolveGuestFilesystemDiskThresholds(
+          { ...config, guestDefaults: { ...config.guestDefaults, disabled: true } },
+          guest,
+          bootDisk,
+        ),
+      ).toEqual(DISABLED_METRIC_THRESHOLDS);
+
+      expect(
+        resolveGuestFilesystemDiskThresholds(
+          {
+            ...config,
+            overrides: {
+              ...config.overrides,
+              'guest:pve1:108': { disabled: true },
+            },
+          },
+          guest,
+          bootDisk,
+        ),
+      ).toEqual(DISABLED_METRIC_THRESHOLDS);
+    });
+
+    it('picks worst severity across measured disks under per-disk thresholds', () => {
+      const disks = [
+        { mountpoint: '/boot', total: 100, used: 74 },
+        { mountpoint: '/mnt/archive', total: 100, used: 96 },
+      ];
+      expect(
+        getWorstDiskSeverity(disks, (disk) =>
+          disk.mountpoint === '/boot' ? { warning: 65, critical: 70 } : DISABLED_METRIC_THRESHOLDS,
+        ),
+      ).toBe('critical');
+      expect(
+        getWorstDiskSeverity(disks, (disk) =>
+          disk.mountpoint === '/boot' ? { warning: 80, critical: 90 } : DISABLED_METRIC_THRESHOLDS,
+        ),
+      ).toBe('normal');
     });
   });
 
@@ -750,14 +1023,15 @@ describe('metricThresholds', () => {
       // A host whose alerts are switched off raises no disk temperature alert,
       // so none of its disks is judged hot.
       expect(resolveDiskTemperatureDisplayThresholds(config, 'nvme', ['host-off'])).toBeNull();
-      // An agent default that switches every host's alerts off does the same.
-      const agentsOff = {
-        ...config,
-        agentDefaults: { ...config.agentDefaults, disabled: true },
-      } as AlertConfig;
-      expect(
-        resolveDiskTemperatureDisplayThresholds(agentsOff, 'nvme', ['host-raised']),
-      ).toBeNull();
+      // An agent default or global Machines switch that turns off all host alerts does the same.
+      for (const agentsOff of [
+        { ...config, agentDefaults: { ...config.agentDefaults, disabled: true } },
+        { ...config, disableAllAgents: true },
+      ] as AlertConfig[]) {
+        expect(
+          resolveDiskTemperatureDisplayThresholds(agentsOff, 'nvme', ['host-raised']),
+        ).toBeNull();
+      }
     });
 
     it('resolves scoped agent:<id> overrides ahead of legacy bare keys for Machine display thresholds (#7546)', () => {
@@ -868,14 +1142,67 @@ describe('metricThresholds', () => {
       // An empty TrueNAS Disks entry is unset: the type's policy applies.
       const trueNASUnset = { ...config, truenasDiskDefaults: {} } as AlertConfig;
       expect(resolve(trueNASUnset, 'nvme', 'disk-plain')).toEqual({ warning: 65, critical: 70 });
-      // TrueNAS Disks defaults that switch alerts off skip every disk's
-      // evaluation, its own override included.
-      const trueNASMuted = {
-        ...config,
-        truenasDiskDefaults: { disabled: true, temperature: { trigger: 62, clear: 57 } },
+      // TrueNAS Disks defaults or global TrueNAS disablement skip every disk, overrides included.
+      for (const trueNASMuted of [
+        {
+          ...config,
+          truenasDiskDefaults: { disabled: true, temperature: { trigger: 62, clear: 57 } },
+        },
+        { ...config, disableAllTrueNAS: true },
+      ] as AlertConfig[]) {
+        expect(resolve(trueNASMuted, 'nvme', 'disk-plain')).toBeNull();
+        expect(resolve(trueNASMuted, 'nvme', 'disk-raised')).toBeNull();
+      }
+    });
+
+    it('suppresses native host sensor temperature thresholds when host or Machines alerts are off', () => {
+      const sensorId = 'coretemp-isa-0000/Package id 0';
+      const sensorHex = Array.from(new TextEncoder().encode(sensorId))
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join('');
+      const config = {
+        enabled: true,
+        guestDefaults: {},
+        nodeDefaults: {},
+        agentDefaults: {},
+        storageDefault: { trigger: 85, clear: 80 },
+        overrides: {
+          [`agent:host-1/sensor:${sensorHex}`]: { temperature: { trigger: 80, clear: 75 } },
+        },
       } as AlertConfig;
-      expect(resolve(trueNASMuted, 'nvme', 'disk-plain')).toBeNull();
-      expect(resolve(trueNASMuted, 'nvme', 'disk-raised')).toBeNull();
+
+      expect(resolveAgentSensorTemperatureThresholds(config, 'host-1', sensorId)).toEqual({
+        warning: 75,
+        critical: 80,
+      });
+      expect(
+        resolveAgentSensorTemperatureThresholds(
+          { ...config, disableAllAgents: true },
+          'host-1',
+          sensorId,
+        ),
+      ).toBeNull();
+      expect(
+        resolveAgentSensorTemperatureThresholds(
+          { ...config, agentDefaults: { disabled: true } },
+          'host-1',
+          sensorId,
+        ),
+      ).toBeNull();
+      expect(
+        resolveAgentSensorTemperatureThresholds(
+          { ...config, overrides: { ...config.overrides, 'agent:host-1': { disabled: true } } },
+          'host-1',
+          sensorId,
+        ),
+      ).toBeNull();
+      expect(
+        resolveAgentSensorTemperatureThresholds(
+          { ...config, overrides: { ...config.overrides, 'host-1': { disabled: true } } },
+          'agent:host-1',
+          sensorId,
+        ),
+      ).toBeNull();
     });
 
     it('reaches a TrueNAS disk only through the agent Disk Temp value', () => {

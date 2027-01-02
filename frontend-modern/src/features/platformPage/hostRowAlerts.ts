@@ -76,3 +76,42 @@ export const describeHostRowStatus = (
   if (!alertReason) return status.label;
   return status.variant === 'success' ? alertReason : `${status.label} · ${alertReason}`;
 };
+
+/**
+ * Worst unacknowledged temperature alert on the host (ignoring child disk or
+ * sensor alerts for CPU temperature), so a cooling reading holds its tone
+ * until clear.
+ */
+const matchesHostTemperatureAlertType = (
+  alertType: string,
+  metric: 'temperature' | 'diskTemperature',
+): boolean => {
+  const normalized = alertType.trim().toLowerCase();
+  return metric === 'temperature'
+    ? normalized === 'temperature' || normalized === 'requested-temperature'
+    : normalized === 'disktemperature' ||
+        normalized === 'disk_temperature' ||
+        normalized === 'disk-temperature';
+};
+
+export const getHostOpenTemperatureAlertSeverity = (
+  host: Resource,
+  alerts: readonly Alert[],
+  metric: 'temperature' | 'diskTemperature' = 'temperature',
+): 'warning' | 'critical' | null => {
+  const ownIds = metric === 'temperature' ? getUnifiedResourceAlertResourceIds(host) : null;
+  let severity: 'warning' | 'critical' | null = null;
+  for (const alert of alerts) {
+    if (
+      alert.acknowledged ||
+      alert.level === 'info' ||
+      !matchesHostTemperatureAlertType(alert.type, metric) ||
+      (ownIds && !ownIds.includes(alert.resourceId))
+    ) {
+      continue;
+    }
+    if (alert.level === 'critical') return 'critical';
+    severity = 'warning';
+  }
+  return severity;
+};

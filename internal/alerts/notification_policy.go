@@ -279,9 +279,13 @@ func (m *Manager) dispatchAlertLocked(alert *Alert, async bool, diagnostics *not
 	}
 	// Resource monitoring policy is a terminal suppression, unlike quiet hours.
 	// An alert already active when the policy changes must not be queued for
-	// replay or reach a callback before reconciliation clears it.
+	// replay or reach a callback before reconciliation clears it. Maintenance is
+	// temporary, so keep NotificationHeld for sendHeldNotifications once it ends.
 	if suppressed, reason := m.operatorSuppressionForAlertNoLock(alert, m.policyNow().UTC()); suppressed {
 		clearQuietHoursNotificationReplay(alert)
+		if reason == "operator_maintenance" {
+			m.holdNotificationNoLock(canonicalTrackingKeyForAlert(alert))
+		}
 		m.recordAlertEventWithDiagnostics(eventlog.TypeNotificationSuppressed, alert, "", reason,
 			"Notification suppressed by resource monitoring policy.", nil, diagnostics)
 		return false
@@ -515,7 +519,7 @@ func (m *Manager) owedRiseNoLock(alert *Alert, trackingKey string, notifyCritica
 	if alert == nil {
 		return
 	}
-	if alert.Level == AlertLevelCritical {
+	if NormalizeAlertLevel(alert.Level) == AlertLevelCritical {
 		if notifyCritical {
 			m.holdNotificationNoLock(trackingKey)
 		}
@@ -538,6 +542,85 @@ const (
 	quietFiringRestoreGrace = 5 * time.Minute
 )
 
+// NotificationHold tells the queue when to check the alert again.
+// Neither the deadline nor a change of state authorizes a send.
+type NotificationHold struct {
+	Held    bool
+	CheckBy time.Time
+	Changed <-chan struct{}
+}
+
+type firingWait struct {
+	start   time.Time
+	paused  bool
+	until   time.Time
+	changed chan struct{}
+}
+
+func firingPause(active *Alert, now time.Time) (time.Time, bool) {
+	if active.Acknowledged {
+		return time.Time{}, true
+	}
+	until, paused := alertSnoozeUntil(active, now)
+	if !paused || until == nil {
+		return time.Time{}, paused
+	}
+	return *until, true
+}
+
+func (m *Manager) closeFiringWaitNoLock(key string) {
+	if wait, ok := m.firingWaits[key]; ok {
+		delete(m.firingWaits, key)
+		close(wait.changed)
+	}
+}
+
+func (m *Manager) closeAllFiringWaitsNoLock() {
+	for _, wait := range m.firingWaits {
+		close(wait.changed)
+	}
+	m.firingWaits = nil
+}
+
+// A pause and the first reading after restart can both end early.
+// Every destination shares the same signal for this occurrence.
+func (m *Manager) waitForFiringNoLock(active *Alert, until time.Time, paused bool) NotificationHold {
+	key := canonicalTrackingKeyForAlert(active)
+	wait, ok := m.firingWaits[key]
+	if !ok || !wait.start.Equal(active.StartTime) || wait.paused != paused || !wait.until.Equal(until) {
+		m.closeFiringWaitNoLock(key)
+		if m.firingWaits == nil {
+			m.firingWaits = make(map[string]firingWait)
+		}
+		wait = firingWait{start: active.StartTime, paused: paused, until: until, changed: make(chan struct{})}
+		m.firingWaits[key] = wait
+	}
+	return NotificationHold{Held: true, CheckBy: until, Changed: wait.changed}
+}
+
+// Active alerts can be updated in place. Compare against the state the
+// queue saw. A routine reading during a snooze must leave the timer alone.
+func (m *Manager) recheckFiringWaitNoLock(active *Alert) {
+	if len(m.firingWaits) == 0 {
+		return
+	}
+	key := canonicalTrackingKeyForAlert(active)
+	wait, ok := m.firingWaits[key]
+	if !ok {
+		return
+	}
+	if wait.start.Equal(active.StartTime) {
+		if wait.paused {
+			if until, paused := firingPause(active, m.policyNow()); paused && until.Equal(wait.until) {
+				return
+			}
+		} else if active.LastSeen.Before(m.unifiedIncidentTrackingSince) {
+			return
+		}
+	}
+	m.closeFiringWaitNoLock(key)
+}
+
 // HoldNotification reports whether a queued message about an alert has to wait
 // for now, whatever the schedule says. The delivery queue asks before every
 // first attempt, without holding any of its own locks.
@@ -547,9 +630,9 @@ const (
 // from quiet hours waits after a start until a check sees the problem again. A
 // recovery from a maintenance window waits until the window is over and the
 // alert has had time to come back.
-func (m *Manager) HoldNotification(alert *Alert, resolved bool) bool {
+func (m *Manager) HoldNotification(alert *Alert, resolved bool) NotificationHold {
 	if m == nil || alert == nil {
-		return false
+		return NotificationHold{}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -567,41 +650,49 @@ func (m *Manager) HoldNotification(alert *Alert, resolved bool) bool {
 	}
 	if !resolved {
 		if !open || !active.StartTime.Equal(alert.StartTime) {
-			return false
+			return NotificationHold{}
 		}
-		if _, snoozed := alertSnoozeUntil(active, now); snoozed || active.Acknowledged {
-			return true
+		if until, paused := firingPause(active, now); paused {
+			return m.waitForFiringNoLock(active, until, true)
 		}
-		if suppressed, _ := m.operatorSuppressionForAlertNoLock(active, now); suppressed {
-			return true
+		// A snooze can reach its deadline without an active alert update.
+		m.recheckFiringWaitNoLock(active)
+		if policy := m.operatorDecisionForAlertNoLock(active, now.UTC()); policy.Suppressed {
+			return NotificationHold{Held: true, CheckBy: policy.EligibleAt}
 		}
-		if _, waited := alert.Metadata[MetadataQuietHoursReplayAt]; waited && active.LastSeen.Before(m.unifiedIncidentTrackingSince) &&
-			now.Sub(m.unifiedIncidentTrackingSince) < quietFiringRestoreGrace {
-			return true
+		if _, waited := alert.Metadata[MetadataQuietHoursReplayAt]; waited && active.LastSeen.Before(m.unifiedIncidentTrackingSince) {
+			until := m.unifiedIncidentTrackingSince.Add(quietFiringRestoreGrace)
+			if now.Before(until) {
+				return m.waitForFiringNoLock(active, until, false)
+			}
+			m.closeFiringWaitNoLock(canonicalTrackingKeyForAlert(active))
 		}
-		return active.NotificationHeld && active.Level == AlertLevelCritical && alert.Level != AlertLevelCritical
+		return NotificationHold{Held: active.NotificationHeld && NormalizeAlertLevel(active.Level) == AlertLevelCritical && NormalizeAlertLevel(alert.Level) != AlertLevelCritical}
 	}
 	if held, _ := alert.Metadata[maintenanceRecoveryMetadata].(bool); !held {
-		return false
+		return NotificationHold{}
 	}
 	key := alert.ID + "\x00" + alert.StartTime.UTC().Format(time.RFC3339Nano)
-	suppressed, _ := m.operatorSuppressionForAlertNoLock(alert, now)
-	if open || suppressed || m.resourceOfflineNoLock(alert.ResourceID) {
+	policy := m.operatorDecisionForAlertNoLock(alert, now.UTC())
+	if open || policy.Suppressed || m.resourceOfflineNoLock(alert.ResourceID) {
 		// Time spent in maintenance or without a working check cannot
 		// confirm a recovery. Start over at the first eligible check.
 		delete(m.maintenanceRecoveries, key)
-		return true
+		return NotificationHold{Held: true, CheckBy: policy.EligibleAt}
 	}
 	since, waiting := m.maintenanceRecoveries[key]
 	if !waiting {
 		if m.maintenanceRecoveries == nil {
 			m.maintenanceRecoveries = make(map[string]time.Time)
 		}
-		m.maintenanceRecoveries[key] = now
-		return true
+		since = now
+		m.maintenanceRecoveries[key] = since
 	}
 	// The entry stays: every destination has its own copy of the recovery.
-	return now.Sub(since) < maintenanceRecoverySettle
+	if until := since.Add(maintenanceRecoverySettle); now.Before(until) {
+		return NotificationHold{Held: true, CheckBy: until}
+	}
+	return NotificationHold{}
 }
 
 // resourceOfflineNoLock reports an open offline alert on the resource or on the
@@ -628,7 +719,7 @@ func (m *Manager) NotifyOpenAlerts(waiting func(alertID string, start time.Time)
 		if alert == nil || alert.Acknowledged {
 			continue
 		}
-		if alert.LastNotified == nil || alert.Level == AlertLevelCritical ||
+		if alert.LastNotified == nil || NormalizeAlertLevel(alert.Level) == AlertLevelCritical ||
 			(waiting != nil && waiting(exportedAlertID(alert, alert.ID), alert.StartTime)) {
 			alert.NotificationHeld = true
 		}
@@ -786,13 +877,13 @@ func quietHoursCategoryForAlert(alert *Alert) string {
 	case "cpu", "memory", "disk", "diskRead", "diskWrite", "networkIn", "networkOut", "temperature", "notification-rehearsal",
 		RequestedDiskAlertType, RequestedDiskForecastAlertType, RequestedCPUAlertType, RequestedMemoryAlertType, RequestedTemperatureAlertType:
 		return "performance"
-	case "queue-depth", "queue-deferred", "queue-hold", "message-age",
+	case "queue-depth", "queue-total", "queue-deferred", "queue-hold", "message-age",
 		"docker-container-health", "docker-container-restart-loop",
 		"docker-container-oom-kill", "docker-container-memory-limit",
 		"diskTemperature", "disk_temperature", "custom-sensor":
 		return "performance"
 	case "usage", "disk-health", "disk-wearout", "zfs-pool-state", "zfs-pool-errors", "zfs-device", "storage-incident", "backup-storage-incident", "backup-posture-incident",
-		"raid", "storage-topology", "backup-age", "snapshot-age":
+		"raid", "storage-topology", "backup-age", "snapshot-age", ReplicationFailedAlertType:
 		return "storage"
 	case "resource-incident":
 		if metadataStringValue(alert.Metadata, "incidentCategory") == unifiedresources.IncidentCategoryAvailability {
@@ -810,6 +901,9 @@ func quietHoursCategoryForAlert(alert *Alert) string {
 		}
 		return "performance"
 	}
+	if strings.HasPrefix(alert.Type, "quarantine-") || strings.HasPrefix(alert.Type, "anomaly-") {
+		return "performance"
+	}
 
 	return ""
 }
@@ -817,7 +911,12 @@ func quietHoursCategoryForAlert(alert *Alert) string {
 func (m *Manager) shouldSuppressNotificationWithDiagnostics(alert *Alert, diagnostics *notificationPolicyDiagnostics) (bool, string) {
 	// Only quiet-hours matches are replayable. Operator policy is checked by
 	// each caller before this helper, because it must drop rather than defer.
-	if !m.isInQuietHoursWithDiagnostics(diagnostics) {
+	return m.shouldSuppressForQuietHoursAtNoLock(alert, m.policyNow(), diagnostics)
+}
+
+func (m *Manager) shouldSuppressForQuietHoursAtNoLock(alert *Alert, now time.Time, diagnostics *notificationPolicyDiagnostics) (bool, string) {
+	clock, valid := m.quietHoursClock(diagnostics)
+	if !valid || !clock.contains(now) {
 		return false, ""
 	}
 	return quietHoursSuppressionForAlert(alert, m.config.Schedule.QuietHours.Suppress)
@@ -828,7 +927,7 @@ func quietHoursSuppressionForAlert(alert *Alert, suppress QuietHoursSuppression)
 		return false, ""
 	}
 
-	if alert.Level != AlertLevelCritical {
+	if NormalizeAlertLevel(alert.Level) != AlertLevelCritical {
 		return true, "non-critical"
 	}
 

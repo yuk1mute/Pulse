@@ -14,7 +14,8 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// addRecentlyResolvedUnlocked records a resolved alert assuming the caller does not hold m.mu.
+// addRecentlyResolvedUnlocked records a resolved alert under resolvedMutex.
+// Callers may hold m.mu because lock order is strictly m.mu -> resolvedMutex.
 func (m *Manager) addRecentlyResolvedUnlocked(resolved *ResolvedAlert) {
 	m.resolvedMutex.Lock()
 	if resolved == nil || resolved.Alert == nil {
@@ -90,14 +91,6 @@ func (m *Manager) consumeRecentlyResolvedForRefireWithPrimaryLock(storageKey str
 	return startTime, resolvedAt, true, true
 }
 
-// addRecentlyResolvedWithPrimaryLock records a resolved alert while preserving the caller's
-// ownership of m.mu. Callers must hold m.mu before invoking this helper.
-func (m *Manager) addRecentlyResolvedWithPrimaryLock(resolved *ResolvedAlert) {
-	m.mu.Unlock()
-	m.addRecentlyResolvedUnlocked(resolved)
-	m.mu.Lock()
-}
-
 // clearAlert removes an alert if it exists.
 func (m *Manager) clearAlert(alertID string) {
 	m.clearAlertWithResolution(alertID, nil)
@@ -108,21 +101,17 @@ func (m *Manager) clearAlert(alertID string) {
 func (m *Manager) clearAlertWithResolution(alertID string, resolution *AlertResolution) {
 	m.mu.Lock()
 	alert, exists := m.getActiveAlertNoLock(alertID)
-	if exists {
-		m.mirrorForgetAlertNoLock(alert)
-		m.removeActiveAlertNoLock(alertID)
-	}
-	m.mu.Unlock()
-
 	if !exists {
+		m.mu.Unlock()
 		return
 	}
-
 	publicID := effectiveAlertID(alert, alertID)
+	m.mirrorForgetAlertNoLock(alert)
+	m.removeActiveAlertNoLock(alertID)
 	alert.Resolution = resolution.Clone()
 	resolvedAlert := m.newResolvedAlert(alert, time.Now(), nil)
-
 	m.addRecentlyResolvedUnlocked(resolvedAlert)
+	m.mu.Unlock()
 
 	m.safeCallResolvedAlertCallback(resolvedAlert, publicID, false)
 	m.saveActiveAlertsAsync("alert-cleared")
@@ -717,8 +706,12 @@ func (m *Manager) removeActiveAlertNoLock(alertID string) {
 	}
 	if exists {
 		delete(m.activeAlerts, key)
+		delete(m.unifiedIncidentRecoveries, key)
 		if currentAlert != nil {
-			delete(m.restoredBackupNotifications, canonicalTrackingKeyForAlert(currentAlert))
+			trackingKey := canonicalTrackingKeyForAlert(currentAlert)
+			delete(m.unifiedIncidentRecoveries, trackingKey)
+			delete(m.restoredBackupNotifications, trackingKey)
+			m.closeFiringWaitNoLock(trackingKey)
 		}
 		m.removeActiveRecoveryAlert(currentAlert, key)
 	}
@@ -726,6 +719,27 @@ func (m *Manager) removeActiveAlertNoLock(alertID string) {
 	// Preserve acknowledgement state so quick alert rebuilds keep user intent.
 	if exists {
 		m.markAckInactiveNoLock(currentAlert, publicID, time.Now())
+	}
+}
+
+// clearOnlineConnectivityAlert clears pending offline confirmation/intent
+// tracking and resolves any open connectivity alert when an agent or Docker
+// host reports online again.
+func (m *Manager) clearOnlineConnectivityAlert(resourceID, saveReason string) {
+	alertID := canonicalConnectivityStateID(resourceID)
+
+	m.mu.Lock()
+	exists := m.hasActiveAlertNoLock(alertID)
+	// The resource was observed online: a healthy observation ends any
+	// in-flight offline confirmation run and pending intent grace.
+	m.core.ApplyDiscrete(reducer.DiscreteSignal{ResourceID: resourceID, Key: canonicalConnectivitySpecID(resourceID), Matched: false, ObservedAt: m.policyNow()}, reducer.DiscreteRule{})
+	intentChanged := m.clearIntentPendingNoLock(alertID)
+	m.mu.Unlock()
+
+	if exists {
+		m.clearAlert(alertID)
+	} else if intentChanged {
+		m.saveActiveAlertsAsync(saveReason)
 	}
 }
 
@@ -737,12 +751,17 @@ func (m *Manager) clearResourceOfflineAlert(resourceID, resourceName, host, reso
 	specKey := canonicalConnectivitySpecID(resourceID)
 
 	var diagnostic discreteRecoveryDiagnostic
+	intentChanged := false
 	m.mu.Lock()
 	defer func() {
 		m.mu.Unlock()
+		if intentChanged && diagnostic.outcome != discreteRecoveryConfirmed {
+			m.saveActiveAlertsAsync("offline intent cleared")
+		}
 		diagnostic.emit(resourceKind, resourceName, host, requiredRecoveryCount)
 	}()
 
+	intentChanged = m.clearIntentPendingNoLock(alertID)
 	diagnostic = m.resolveDiscreteRecoveryNoLock(resourceID, specKey, alertID, requiredRecoveryCount)
 }
 
@@ -785,14 +804,8 @@ func (m *Manager) resolveDiscreteRecoveryNoLock(resourceID, specKey, alertID str
 	// An existing alert the core does not know about means it was firing:
 	// adopt it before the healthy observation, exactly as the old engine
 	// treated any active alert as previously firing.
-	if adopted, adoptedExists := m.getActiveAlertNoLock(alertID); adoptedExists && adopted != nil {
-		if _, known := m.core.Incident(resourceID, specKey); !known {
-			ackAt := time.Time{}
-			if adopted.AckTime != nil {
-				ackAt = *adopted.AckTime
-			}
-			m.core.SeedFiringIncident(resourceID, specKey, reducerSeverityForLevel(adopted.Level), adopted.StartTime, adopted.Acknowledged, adopted.AckUser, ackAt)
-		}
+	if adopted, adoptedExists := m.getActiveAlertNoLock(alertID); adoptedExists {
+		m.ensureReducerIncidentSeededNoLock(resourceID, specKey, adopted)
 	}
 
 	events := m.core.ApplyDiscrete(reducer.DiscreteSignal{
@@ -883,15 +896,11 @@ func (m *Manager) resolveActiveAlertNoLock(alertID string) (string, bool) {
 	}
 	publicID := effectiveAlertID(alert, alertID)
 
-	if recordAlertResolved != nil {
-		recordAlertResolved(alert)
-	}
-
 	m.mirrorForgetAlertNoLock(alert)
 	m.removeActiveAlertNoLock(alertID)
 	resolvedAlert := m.newResolvedAlert(alert, time.Now(), nil)
 
-	m.addRecentlyResolvedWithPrimaryLock(resolvedAlert)
+	m.addRecentlyResolvedUnlocked(resolvedAlert)
 
 	m.safeCallResolvedAlertCallback(resolvedAlert, publicID, true)
 	m.saveActiveAlertsAsync("alert-resolved")

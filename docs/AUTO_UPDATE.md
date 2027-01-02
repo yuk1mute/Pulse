@@ -353,10 +353,9 @@ Server updates and monitored container updates are separate operations.
 ### ProxmoxVE LXC (Manual)
 
 Work **inside the existing Pulse LXC**, not on the Proxmox host or a monitored
-guest. Follow the [existing-installation update procedure](INSTALL.md#-updates),
-including its helper-ownership check. On a community-scripts installation,
-`/bin/update` can be a different updater; its filename does not establish that
-it uses Pulse's signed installer or accepts an exact target version.
+guest. Follow the [existing-installation update procedure](INSTALL.md#-updates).
+On a community-scripts installation, `/bin/update` can be a different updater,
+so [check who owns it](INSTALL.md#check-who-owns-the-update-command) first.
 
 After the update, [check that monitoring resumed](#check-that-monitoring-resumed).
 
@@ -371,28 +370,30 @@ on a host**.
 
 ### A helper selects a Helm-chart release
 
-A Pulse server release uses a tag such as `vX.Y.Z`. A `helm-chart-*` release
-contains a Kubernetes chart, not the Linux server archive. A helper selecting
-a chart does not establish that Pulse's server release is missing or that
-GitHub's latest-release pointer is wrong; preserve the selected tag and error.
+An update or install can stop with a message such as
+`No asset matching 'pulse-v*-linux-amd64.tar.gz' found`, or name a
+`helm-chart-*` release. The helper picked the wrong download: that release
+contains a Kubernetes chart, not the Linux server archive. Pulse server
+releases use tags such as `vX.Y.Z`.
 
-Do not supply a GitHub personal access token, bypass signatures or change
-permissions to make that helper continue. An unknown helper may ignore
-`--version`; even a Pulse-owned helper must download its installer before the
-installer can apply that option. Adding the flag is not proof of an exact or
-successful update.
+1. Do not give the helper a GitHub personal access token or bypass signatures.
+   Community downloads are public and need no token. If you already entered
+   one, revoke it in GitHub.
+2. Inside the Pulse LXC, check the running version and service health. Do not
+   recreate the LXC or install a second server: your configuration, keys and
+   history are in the existing one. If this was a first install, check
+   `pct list` on the Proxmox host for a partly created container.
+3. [Check who owns the update command](INSTALL.md#check-who-owns-the-update-command).
+   An unknown helper may ignore `--version`, so adding it may not change which
+   release is picked.
+4. On a Community server, use the signed installer with an exact `PULSE_VERSION`,
+   as described in the [update procedure](INSTALL.md#-updates), after checking
+   the installed service and paths. Private Pro installations must retain their
+   private runtime.
 
-Before another attempt, check the running version and service health and
-preserve the existing container, configuration, keys and history. Do not
-recreate the LXC or install a second server to recover from release selection.
-For a public Community server, the
-[existing-installation procedure](INSTALL.md#-updates) links the signed
-server-installer flow with an exact `PULSE_VERSION`; use it only after checking
-the installed service and paths. Private Pro installations must retain their
-private runtime, not substitute that public installer. Use
-[update failure checks](#update-failed) if the attempted update's result is
-uncertain. Guidance is not confirmation that the helper or installation is
-repaired.
+If you cannot tell whether the attempt changed anything, use the
+[update failure checks](#update-failed). If you report the problem, include the
+release tag the helper picked and its error message.
 
 ### Source Build
 
@@ -554,7 +555,8 @@ name, ordered by their timestamped names, not by verified restore readiness.
 New installers rotate only copies with a matching `.pulse-snapshot` ownership
 sidecar beside the directory. Older copies without a sidecar, unrecognised
 records and replaced directories are left unchanged and reported; they do not
-count towards that limit and can still occupy disk space. Do not create or
+count towards that limit and can still occupy disk space. You can
+[remove them yourself](#free-up-space-for-an-update). Do not create or
 copy a sidecar to make a directory eligible for deletion. The record identifies
 an installer copy; it does not establish that the copy can be restored.
 An update that aborts before replacing files can remove the verified copy it
@@ -626,7 +628,7 @@ explicit downgrade through `/api/updates/apply`, even with `allowDowngrade`.
 
 History entries are stored in `update-history.jsonl` under the Pulse data directory (`/etc/pulse` or `/data`), and exposed via `GET /api/updates/history` and `GET /api/updates/history/entry?id=<event_id>` (admin `settings:read`). In-app rollback from a retained managed backup calls `POST /api/updates/rollback` (admin `settings:write`, JSON `{"eventId": "<event_id>"}`), rejecting unknown event IDs with HTTP `404` and rejecting Docker installs, missing, incomplete or unmanaged backups, or concurrent updates with HTTP `409`.
 
-In **Settings → System → Updates → Update History**, failed or interrupted entries show their recorded failure cause inline directly beneath the entry row (without requiring hover), including a stage/cause badge when classifiable (`Interrupted`, `Disk space`, `Download`, `Signature check`, `Checksum check`, `Extraction`, `Pre-install check`, `Backup`, `Install`, `Staging`, or `Restart`), the full recorded message, and any extra diagnostic details.
+In **Settings → System → Updates → Update History**, failed or interrupted entries show their recorded failure cause inline directly beneath the entry row (without requiring hover), including a stage/cause badge when classifiable (`Interrupted`, `Disk space`, `Download`, `Signature check`, `Checksum check`, `Extraction`, `Pre-install check`, `Backup`, `Install`, `Staging`, or `Restart`), the full recorded message, and any extra diagnostic details. An update that installed but lost its result when Pulse restarted is listed as `Succeeded` once the version that ran next confirms it, and keeps **Roll back** while its backup is retained.
 
 Systemd/LXC update runs write detailed logs to `/var/log/pulse/update-<timestamp>.log`.
 
@@ -674,14 +676,15 @@ privately when that systemd/LXC update produced one; a server journal alone may
 not contain the installer failure. Missing logs are unavailable evidence, not
 proof that no change occurred. Do not enable Debug or repeat the failing action.
 
-If the error names disk space, check headroom on the actual staging, installation
-and data filesystems before planning another attempt. The updater already prunes
+If the error names disk space, [free up space](#free-up-space-for-an-update)
+before planning another attempt. The updater already prunes
 stale `pulse-update-*` temporary directories older than one hour and excess
 retained `backup-*` snapshots beyond three, reclaims the downloaded archive
 immediately after extraction, and falls back to an alternate temporary root when
 extraction needs more space, yet the release payload and rollback snapshot still
-need headroom. Do not delete configuration backups, keys or history to clear the
-error. A download error surfaces only after up to three automatic attempts on
+need headroom.
+
+A download error surfaces only after up to three automatic attempts on
 transient transport or mid-stream failures, and needs its original HTTP,
 connectivity or certificate evidence, so do not disable TLS verification or switch a
 paid Pro installation to the public Community runtime as a workaround.
@@ -689,6 +692,42 @@ paid Pro installation to the public Community runtime as a workaround.
 Share only the relevant times, versions, failed step and redacted error. Keep
 full logs, service environments, configuration, credentials and private backup
 paths out of public reports.
+
+### Free up space for an update
+
+These steps are for a systemd or LXC server with the default paths. An update
+needs about 1.2 GiB free, plus room for a copy of your configuration.
+
+1. **See what is using the space.** Run this inside the Pulse host or LXC. It
+   only reads:
+
+   ```bash
+   sudo sh -c 'df -h /etc /opt/pulse; du -shc /etc/pulse.backup.* /opt/pulse/config-backups/*'
+   ```
+
+   A `cannot access` line means there are no copies in that place.
+2. **Find the copies Pulse will never remove.** Installers before v6.7.0 left
+   a copy of your configuration at each upgrade, without a matching
+   `.pulse-snapshot` file beside it. Later installers leave those copies alone
+   and say `Left N unrecognised configuration backup directories unchanged`.
+   Copies that do have the file are cleaned up for you, down to the newest five.
+3. **Make sure you don't need them.** Pulse should be running normally, and you
+   should have a [current backup](MIGRATION.md#full-state-recovery) kept
+   somewhere else. If you might go back to v5, move its copy to another disk
+   instead of deleting it. The copies contain passwords and keys, so keep them
+   private.
+4. **Delete the old copies one at a time,** using the full name from step 1:
+
+   ```bash
+   sudo rm -r /etc/pulse.backup.YYYYMMDD-HHMMSS
+   ```
+
+   Don't use a wildcard. Never delete `/etc/pulse` itself or its `backup-*`
+   folders, which **Roll back** uses.
+
+If that isn't enough, `journalctl --disk-usage` shows how much the system logs
+take. Otherwise, give the disk more room. Do not delete keys or history to
+clear the error.
 
 ### In-app update stalls during extraction on a low-memory LXC or small host
 
@@ -713,10 +752,10 @@ disk whenever a disk location has room. The updater that runs is the one in
 the version you are updating from, so an update started from an earlier
 version can still use `/tmp`.
 
-Community archives after v6.11.0 are about a fifth of their earlier size, because
-they carry the agent for the server's own platform only. That makes this stall
-much less likely, also when an older version starts the update. Pulse Pro
-archives still bundle the agents for every platform.
+Community archives from v6.12.0 on, and Pulse Pro archives from v6.13.0 on, are about
+a fifth of their earlier size, because they carry the agent for the server's own
+platform only. That makes this stall much less likely, also when an older version
+starts the update.
 
 1. **Check running state first.** After stopping the stalled attempt and
    regaining shell access, check `systemctl is-active pulse` and the running

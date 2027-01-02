@@ -9,9 +9,14 @@ import {
 import {
   ALERT_RESOURCE_METRIC_OFF_VALUE,
   ALERT_RESOURCE_TABLE_SLIDER_METRICS,
+  formatAlertResourceColumnLabel,
   getAlertResourceEnabledDefault,
+  getAlertResourceMetricBounds,
+  getAlertResourceMetricStep,
   isAlertResourceMetricOff,
+  normalizeAlertResourceMetricKey,
 } from './alertResourceTableModel';
+import { formatMetricValue } from '@/features/alerts/thresholds/helpers';
 import {
   ALERT_BULK_EDIT_CANCEL_LABEL,
   ALERT_BULK_EDIT_CLEAR_LABEL,
@@ -29,37 +34,6 @@ interface BulkEditDialogProps {
   onSave: (thresholds: Record<string, number | undefined>) => void;
   selectedIds: string[];
   columns: string[];
-}
-
-export function normalizeMetricKey(column: string): string {
-  const key = column.trim().toLowerCase();
-  const mapped = new Map<string, string>([
-    ['cpu %', 'cpu'],
-    ['memory %', 'memory'],
-    ['disk %', 'disk'],
-    ['disk r mb/s', 'diskRead'],
-    ['disk w mb/s', 'diskWrite'],
-    ['net in mb/s', 'networkIn'],
-    ['net out mb/s', 'networkOut'],
-    ['usage %', 'usage'],
-    ['temp °c', 'temperature'],
-    ['temperature °c', 'temperature'],
-    ['temperature', 'temperature'],
-    ['restart count', 'restartCount'],
-    ['restart window', 'restartWindow'],
-    ['restart window (s)', 'restartWindow'],
-    ['memory warn %', 'memoryWarnPct'],
-    ['memory critical %', 'memoryCriticalPct'],
-    ['warning size (gib)', 'warningSizeGiB'],
-    ['critical size (gib)', 'criticalSizeGiB'],
-    ['disk temp °c', 'diskTemperature'],
-    ['backup', 'backup'],
-    ['snapshot', 'snapshot'],
-  ]).get(key);
-  if (mapped) {
-    return mapped;
-  }
-  return key.replace(/[^a-zA-Z0-9]/g, '');
 }
 
 export function BulkEditDialog(props: BulkEditDialogProps) {
@@ -92,32 +66,6 @@ export function BulkEditDialog(props: BulkEditDialogProps) {
     setInvalidMetrics((prev) => ({ ...prev, [metric]: undefined }));
   };
 
-  const getMetricBounds = (metric: string): { min: number; max: number; step: number | 'any' } => {
-    switch (metric) {
-      case 'cpu':
-      case 'memory':
-      case 'disk':
-      case 'memoryWarnPct':
-      case 'memoryCriticalPct':
-      case 'usage':
-        return { min: 1, max: 100, step: 1 };
-      case 'temperature':
-      case 'diskTemperature':
-        return { min: 20, max: 120, step: 1 };
-      case 'diskRead':
-      case 'diskWrite':
-      case 'networkIn':
-      case 'networkOut':
-        return { min: 0.01, max: 10000, step: 'any' };
-      case 'restartCount':
-        return { min: 1, max: 100, step: 1 };
-      case 'restartWindow':
-        return { min: 1, max: 3600, step: 60 };
-      default:
-        return { min: 1, max: 1000, step: 1 };
-    }
-  };
-
   return (
     <Dialog
       isOpen={props.isOpen}
@@ -133,24 +81,30 @@ export function BulkEditDialog(props: BulkEditDialogProps) {
       <div class="space-y-6 overflow-y-auto px-1 flex-1 min-h-0">
         <For each={props.columns}>
           {(column) => {
-            const metric = normalizeMetricKey(column);
+            const metric = normalizeAlertResourceMetricKey(column);
             if (metric === 'backup' || metric === 'snapshot') return null;
-            const bounds = getMetricBounds(metric);
+            const bounds = getAlertResourceMetricBounds(metric);
+            const step = getAlertResourceMetricStep(metric);
+            const defaultSliderValue = Math.max(
+              bounds.min,
+              Math.min(bounds.max, getAlertResourceEnabledDefault(metric)),
+            );
             const val = () => thresholds()[metric];
             const isOff = () => isAlertResourceMetricOff(val());
             const invalidMessage = () => invalidMetrics()[metric];
+            const columnLabel = () => formatAlertResourceColumnLabel(column);
             const errorId = `bulk-edit-dialog-${dialogId}-${metric}-error`;
 
             return (
               <div class="space-y-2 pb-4 border-b border-border-subtle last:border-0">
                 <div class="flex items-center justify-between mb-2">
-                  <span class="text-sm font-medium text-base-content">{column}</span>
+                  <span class="text-sm font-medium text-base-content">{columnLabel()}</span>
                   <div class="flex items-center gap-2">
                     <span class="text-xs text-muted font-mono">
                       {isOff()
                         ? getAlertResourceTableMetricPlaceholder(true)
                         : val() !== undefined
-                          ? val()
+                          ? formatMetricValue(metric, val())
                           : ALERT_BULK_EDIT_UNCHANGED_LABEL}
                     </span>
                     <StatusBadge
@@ -168,7 +122,7 @@ export function BulkEditDialog(props: BulkEditDialogProps) {
                         }));
                       }}
                       {...ALERT_RESOURCE_TABLE_METRIC_OFF_TOGGLE_PROPS}
-                      ariaLabel={`${column} alerts`}
+                      ariaLabel={`${columnLabel()} alerts`}
                     />
                   </div>
                 </div>
@@ -177,7 +131,7 @@ export function BulkEditDialog(props: BulkEditDialogProps) {
                     {ALERT_RESOURCE_TABLE_SLIDER_METRICS.has(metric) ? (
                       <div class={`py-1.5 px-1 ${val() === undefined ? 'opacity-65' : ''}`}>
                         <ThresholdSlider
-                          ariaLabel={`${column} threshold`}
+                          ariaLabel={`${columnLabel()} threshold`}
                           type={
                             metric === 'diskTemperature'
                               ? 'temperature'
@@ -185,7 +139,7 @@ export function BulkEditDialog(props: BulkEditDialogProps) {
                           }
                           min={bounds.min}
                           max={bounds.max}
-                          value={val() !== undefined && !isOff() ? val()! : bounds.min}
+                          value={val() !== undefined && !isOff() ? val()! : defaultSliderValue}
                           disabled={isOff()}
                           onChange={(v) => {
                             if (v < bounds.min || v > bounds.max) return;
@@ -197,7 +151,7 @@ export function BulkEditDialog(props: BulkEditDialogProps) {
                     ) : (
                       <input
                         type="number"
-                        aria-label={`${column} threshold`}
+                        aria-label={`${columnLabel()} threshold`}
                         aria-invalid={invalidMessage() ? 'true' : undefined}
                         aria-describedby={invalidMessage() ? errorId : undefined}
                         class={`w-full h-9 rounded-md border bg-surface px-3 py-1 text-sm shadow-xs transition-colors focus:outline-hidden focus:ring-2 ${
@@ -207,7 +161,7 @@ export function BulkEditDialog(props: BulkEditDialogProps) {
                         }`}
                         min={bounds.min}
                         max={bounds.max}
-                        step={bounds.step}
+                        step={step}
                         value={draftInputs()[metric] ?? (isOff() ? '' : (val() ?? ''))}
                         placeholder={
                           isOff()
@@ -244,7 +198,7 @@ export function BulkEditDialog(props: BulkEditDialogProps) {
                     <Show when={val() !== undefined || Boolean(invalidMessage())}>
                       <button
                         type="button"
-                        aria-label={`Clear ${column} change`}
+                        aria-label={`Clear ${columnLabel()} change`}
                         class="min-h-11 rounded-sm px-1.5 text-xs text-muted hover:text-red-600 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500 transition-colors sm:min-h-0 dark:hover:text-red-400"
                         onClick={() => {
                           clearMetricDraftState(metric);

@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -29,38 +30,19 @@ func copyWebhookConfigs(webhooks []WebhookConfig) []WebhookConfig {
 		return nil
 	}
 
-	copies := make([]WebhookConfig, 0, len(webhooks))
-	for _, webhook := range webhooks {
-		clone := webhook
-		if len(clone.Headers) > 0 {
-			headers := make(map[string]string, len(webhook.Headers))
-			for k, v := range clone.Headers {
-				headers[k] = v
-			}
-			clone.Headers = headers
-		}
-		if len(clone.CustomFields) > 0 {
-			custom := make(map[string]string, len(clone.CustomFields))
-			for k, v := range clone.CustomFields {
-				custom[k] = v
-			}
-			clone.CustomFields = custom
-		}
-		if len(clone.TagFilter) > 0 {
-			clone.TagFilter = append([]string(nil), clone.TagFilter...)
-		}
-		copies = append(copies, clone)
+	copies := make([]WebhookConfig, len(webhooks))
+	for i, webhook := range webhooks {
+		copies[i] = copyWebhookConfig(webhook)
 	}
-
 	return copies
 }
 
 func copyWebhookConfig(webhook WebhookConfig) WebhookConfig {
-	clones := copyWebhookConfigs([]WebhookConfig{webhook})
-	if len(clones) == 0 {
-		return WebhookConfig{}
-	}
-	return clones[0]
+	// Even empty maps can receive template defaults on a test request.
+	webhook.Headers = maps.Clone(webhook.Headers)
+	webhook.CustomFields = maps.Clone(webhook.CustomFields)
+	webhook.TagFilter = slices.Clone(webhook.TagFilter)
+	return webhook
 }
 
 // NormalizeWebhookConfig canonicalizes service-specific webhook configuration fields
@@ -150,13 +132,20 @@ func annotateResolvedMetadata(alert *alerts.Alert, resolvedAt time.Time) {
 	alert.Metadata[metadataResolvedAt] = resolvedAt.Format(time.RFC3339Nano)
 }
 
-// alertNameOnNode names an alert's resource and the machine it runs on. A
-// machine's own alert has the same name for both.
-func alertNameOnNode(alert *alerts.Alert) string {
-	if alert.Node == "" || alert.Node == alert.ResourceName {
-		return alert.ResourceName
+// A host's own alert often carries its name as both resource and node.
+// Keep the raw fields for templates and only drop the duplicate in text.
+func distinctAlertNode(resource, node string) string {
+	if node == resource {
+		return ""
 	}
-	return alert.ResourceName + " on " + alert.Node
+	return node
+}
+
+func alertNameOnNode(alert *alerts.Alert) string {
+	if node := distinctAlertNode(alert.ResourceName, alert.Node); node != "" {
+		return alert.ResourceName + " on " + node
+	}
+	return alert.ResourceName
 }
 
 // worstFirst orders a group for its message: critical before warning before
@@ -206,15 +195,16 @@ func resolvedAlertLabel(alert *alerts.Alert) string {
 // the alert that cleared and never calls the resource healthy, because another
 // alert on it can still be open. A close that was not a recovery, such as a
 // node alert that moved to the Pulse agent now monitoring the machine, says
-// what happened instead.
-func resolvedAlertMessage(alert *alerts.Alert) string {
+// what happened instead. Only the standard recovery line is guaranteed to
+// include the resource and its host, so other messages need those details.
+func resolvedAlertMessage(alert *alerts.Alert) (message string, namesResource bool) {
 	if summary := resolvedAlertNotRecoveredSummary(alert); summary != "" {
-		return summary
+		return summary, false
 	}
 	if alert.Type == "package-updates" {
-		return alert.Message
+		return alert.Message, false
 	}
-	return resolvedAlertListEntry(alert) + " has cleared"
+	return resolvedAlertListEntry(alert) + " has cleared", true
 }
 
 // resolvedAlertNotRecoveredSummary names the alert in its resolution summary,
@@ -375,6 +365,7 @@ func NormalizeAppriseConfig(cfg AppriseConfig) AppriseConfig {
 }
 
 type notificationRecord struct {
+	recipients   emailRecipientSet
 	successOrder int64
 	lastSent     time.Time
 	alertStart   time.Time

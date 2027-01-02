@@ -627,6 +627,13 @@ export const InfrastructureSourceManager: Component<InfrastructureSourceManagerP
       Boolean(props.onAddSourceStep || props.onAddSource) &&
       infrastructureRows().some((row) => rowNeedsAgentCoverage(row)),
   );
+  // "Install node agents" beside Manage needs more room than "Install agent".
+  const actionColumnWidth = createMemo(() => {
+    if (!actionColumnShowsInstall()) return 'w-28';
+    return infrastructureRows().some((row) => row.isCluster && rowNeedsAgentCoverage(row))
+      ? 'w-64'
+      : 'w-48';
+  });
   const now = useRelativeTimeNow();
   const lastDiscoveryResultText = createMemo(() =>
     formatRelativeTimestamp(props.discoveryScanStatus().lastResultAt, now()),
@@ -682,7 +689,9 @@ export const InfrastructureSourceManager: Component<InfrastructureSourceManagerP
       return `Pulse is scanning ${subnet} for ${discoveryScanTargetLabel}. Candidates appear below for review before anything is added.`;
     }
     if (discoveredCandidateCount() > 0) {
-      return `${formatCount(discoveredCandidateCount(), 'candidate')} found on ${subnet}. Review and add credentials before Pulse starts monitoring ${discoveredCandidateCount() === 1 ? 'it' : 'them'}.`;
+      const found = `${formatCount(discoveredCandidateCount(), 'candidate')} found on ${subnet}.`;
+      if (props.readOnly) return found;
+      return `${found} Review and add credentials before Pulse starts monitoring ${discoveredCandidateCount() === 1 ? 'it' : 'them'}.`;
     }
     if (!props.discoveryEnabled) {
       return `Enable discovery to scan configured networks for ${discoveryScanTargetLabel}.`;
@@ -782,20 +791,20 @@ export const InfrastructureSourceManager: Component<InfrastructureSourceManagerP
   });
   const useCardLayout = createMemo(() => layoutWidth() <= CARD_LAYOUT_MAX_WIDTH_PX);
 
-  const discoveryCompact = createMemo(
-    () =>
-      !props.discoveryEnabled &&
-      discoveredCandidateCount() === 0 &&
-      !props.discoveryScanStatus().scanning &&
-      !discoveryErrorSummary(props.discoveryScanStatus().errors) &&
-      hasAnyConfigured(),
-  );
+  const discoveryCompact = createMemo(() => {
+    const status = props.discoveryScanStatus();
+    if (status.scanning || discoveredCandidateCount() > 0) return false;
+    const errors = discoveryErrorSummary(status.errors);
+    if (props.readOnly)
+      return !props.discoveryEnabled || Boolean(errors) || !lastDiscoveryResultText();
+    return !props.discoveryEnabled && !errors && hasAnyConfigured();
+  });
 
   const discoveryMonitorBand = () => (
     <section aria-label="Discover Proxmox systems" class="border-b border-border px-4 py-3">
       <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div class="min-w-0 flex-1">
-          <Show when={!discoveryCompact()}>
+          <Show when={!discoveryCompact() && !props.readOnly}>
             <div class="text-[11px] font-medium uppercase tracking-[0.08em] text-muted">
               Optional setup
             </div>
@@ -970,9 +979,14 @@ export const InfrastructureSourceManager: Component<InfrastructureSourceManagerP
   // wrapper resets wrapping: the prose below must wrap, not clip.
   const emptyStateContent = () => (
     <div class="mx-auto max-w-3xl space-y-2 whitespace-normal">
-      <div class="text-sm font-semibold text-base-content">Start monitoring infrastructure</div>
-      <p>{getInfrastructureEmptyStateSummary()}</p>
-      <p class="text-xs leading-5 text-muted">{getInfrastructureEmptyStateDetail()}</p>
+      <Show
+        when={!props.readOnly}
+        fallback={<p>This view is read-only. Ask an administrator to add a system.</p>}
+      >
+        <div class="text-sm font-semibold text-base-content">Start monitoring infrastructure</div>
+        <p>{getInfrastructureEmptyStateSummary()}</p>
+        <p class="text-xs leading-5 text-muted">{getInfrastructureEmptyStateDetail()}</p>
+      </Show>
     </div>
   );
 
@@ -1105,7 +1119,7 @@ export const InfrastructureSourceManager: Component<InfrastructureSourceManagerP
                 </TableHead>
                 <Show when={actionColumnVisible()}>
                   <TableHead
-                    class={`${actionColumnShowsInstall() ? 'w-48' : 'w-28'} px-3 py-1.5 text-right text-[11px] font-medium text-muted whitespace-nowrap`}
+                    class={`${actionColumnWidth()} px-3 py-1.5 text-right text-[11px] font-medium text-muted whitespace-nowrap`}
                   >
                     Actions
                   </TableHead>

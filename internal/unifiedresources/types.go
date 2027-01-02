@@ -396,6 +396,7 @@ type ProxmoxData struct {
 	AgentVersion                 string              `json:"agentVersion,omitempty"`
 	NetworkInterfaces            []NetworkInterface  `json:"networkInterfaces,omitempty"`
 	Accelerators                 []string            `json:"accelerators,omitempty"`
+	DiskVolumes                  []string            `json:"-"` // Proxmox volumes behind a VM's virtual disks; Disks holds its guest's own filesystems.
 	OSTemplate                   string              `json:"osTemplate,omitempty"`
 	HasDocker                    bool                `json:"hasDocker,omitempty"`
 	DockerCheckedAt              *time.Time          `json:"dockerCheckedAt,omitempty"`
@@ -1956,7 +1957,7 @@ type K8sData struct {
 	IntervalSeconds              int                    `json:"intervalSeconds,omitempty"` // cluster: telemetry interval
 	NodeUID                      string                 `json:"nodeUid,omitempty"`
 	NodeName                     string                 `json:"nodeName,omitempty"`
-	Ready                        bool                   `json:"ready,omitempty"`
+	Ready                        *bool                  `json:"ready,omitempty"` // nodes only, so false is explicit
 	Unschedulable                bool                   `json:"unschedulable,omitempty"`
 	Roles                        []string               `json:"roles,omitempty"`
 	KubeletVersion               string                 `json:"kubeletVersion,omitempty"`

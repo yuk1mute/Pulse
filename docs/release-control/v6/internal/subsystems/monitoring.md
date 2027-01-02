@@ -729,6 +729,28 @@ fallback to the remaining apply and clearing on return.
 
 ### Notification delivery health does not hold the monitoring tick
 
+For `notification_storage_unsettled`, describe the failed record write
+and ask the operator to check server disk space and write permissions.
+Do not infer a delivery failure from an unsaved receipt. Count known
+stopped deliveries separately. If alert verification is also unavailable,
+name both causes and give one set of checks. See
+`TestNotificationDeliveryAlertMessageNamesTheOutcome` and
+`TestNotificationDeliveryAlertMessageCombinesPausedChecks`.
+
+A new, changed or cleared delivery warning requests the current tenant
+state after the projection lock is released. This keeps the list and
+badge in sync with a manual refresh. The regular poll covers count
+changes within the same condition. See
+`TestProjectNotificationDeliveryHealthLifecycle`.
+
+Reconcile the active warning when a status refresh unblocks storage.
+Use the queue callback after releasing storage locks. A monitoring read
+already owns the projection and must not re-enter it. Cover both paths
+in `TestDirectRecoveryRefreshUpdatesMonitoring`.
+When every destination uses direct sends, the queue has no completed
+jobs to signal the failure. Notify monitoring after a direct fallback.
+See `TestDirectRecoverySignalsFailedWriteWithoutOtherDestinations`.
+
 Periodic notification-health evaluation still starts from the poll tick and
 uses the existing five-minute throttle. Each monitor signals one worker with
 at most one pending wake. A health check waiting to read or project its result
@@ -2378,9 +2400,18 @@ only while the connection still has the address it polled, and keeps the connect
 address, guest link and certificate pin saved for each cluster member. It takes that
 lock without holding `m.mu` or `config.Mu`.
 
-Settings handlers still edit the in-memory list under `config.Mu` while polls use
+Most settings handlers still edit the in-memory list under `config.Mu` while polls use
 `m.mu`. The reload replaces that list from the file. Proof:
 `monitor_pve_settings_overlap_test.go`, `persistence_nodes_update_test.go`.
+
+### A cluster found while listing connections is stored under both locks (1 January 2027)
+
+Listing connections retries cluster detection and stored the result under `config.Mu`
+alone, while polls read the same connection under `m.mu`. `Monitor.EditConfig` takes
+`config.Mu` and then `m.mu`, and that store now uses it. The handler resolves the
+monitor first, because building one takes `config.Mu`. It normalises and saves copies,
+and writes the file after releasing both locks. Proof:
+`TestEditConfigIsSafeWithPollReaders`, `TestClusterDetectionSurvivesMonitorReload`.
 
 ### Repeatable resource wiring publishes a complete binding once
 
@@ -3350,6 +3381,26 @@ and uncertain memory/network/OS/version replies across repeated polls and cold
 collectors. Existing backup, lock, transport and observation contracts remain
 required; all responses in this fixture are synthetic.
 
+### Guest agent readings can be turned off per connection (29 December 2026)
+
+`PVEInstance.DisableGuestAgentReads` (`internal/config/config.go`,
+`internal/config/pve_instances.go`, `false` by default, `Pulse#2439`) stops every
+QEMU guest agent request that Pulse makes while monitoring that connection:
+
+- `buildVMFromClusterResource` (`internal/monitoring/monitor_pve_guest_builders.go`)
+  is the only polling path that enters a guest. With the choice on it treats the
+  VM as one without an agent, including when VM status is missing and recent
+  evidence would otherwise allow a read. Diagnostics (`internal/api/diagnostics.go`)
+  skips its own guest test and says so.
+- The VM reports `guestAgentStatus` `reads-off` and `diskStatusReason`
+  `agent-reads-off`. A linked Pulse Agent still supplies its disks. An earlier
+  guest agent disk reading is not carried forward, because nothing will renew it.
+- Readings that Proxmox itself reports are unchanged. So are the lock, replication
+  and uncertain-reply pauses on connections that keep guest agent readings.
+
+Verified by `TestDisabledGuestAgentReadsSendNothingToTheGuest` and
+`TestDiagnosticsProxmoxNodeSelection`. Work already started can finish.
+
 ### Guest-agent coordination around backups — issue #2439
 
 A completed OS-info outcome keeps its suppression semantics even when
@@ -3936,6 +3987,14 @@ Pulse. Completeness comes from the cluster state only when that state is the
 report the publication was built from. `podsTruncated` is copied from the report
 and is neither persisted nor served. An older agent that sends exactly
 `kubernetesDefaultPodLimit` pods counts as cut off.
+
+### A machine in warning still has an answering agent
+
+`hostAgentLivenessFromReadStateView` describes the agent, not the machine. An agent
+that reports on time is `online` even when its machine is a warning, for a disk at
+risk or a Kubernetes node that isn't ready. The guest poller uses the same rule, so
+a VM or container keeps the memory and disk readings of the agent inside it.
+`internal/monitoring/kubernetes_node_guest_memory_test.go` pins this.
 
 ### Kubernetes pod measurements
 
@@ -4752,7 +4811,9 @@ established connectivity, marks node metrics unavailable, and must not resolve
 an active metric incident from that response. Populated objects must include
 non-null CPU, memory used and memory total measurements, with non-negative
 usage and a positive memory denominator. Missing fields must not become zero
-usage. Since the poller has a single node-metrics availability flag, incomplete
+usage. A wrongly typed measurement returns a decode error that names its field;
+the Go struct name in that error is not a contract.
+Since the poller has a single node-metrics availability flag, incomplete
 CPU or memory makes the node metrics unavailable together; unrelated status
 fields are not required. Explicit zero CPU and memory usage remain valid.
 
@@ -11368,6 +11429,13 @@ cancellation, replacement, retirement, late completion and ordinary recovery.
 controls to the real HTTP client. Synthetic proofs do not establish #2606's
 reported eleven-hour cause, native PVE recovery or published availability.
 
+After an inventory is published, `pollReplicationStatusOwned` hands that same
+inventory to `CheckReplicationJobs`, outside the monitor lock and inside the
+mock-mode fence. An empty inventory goes too, so a deleted job ends its alert. A
+failed, cancelled or replaced poll hands over nothing and leaves alerts alone.
+Retiring a duplicate cluster connection clears that connection's replication
+alerts. Proof: `TestReplicationPollRaisesAndClearsFailureAlert`.
+
 ### Non-destructive PVE backup access guidance
 
 Backup storage-list/content access warnings name the attempted endpoint and
@@ -12525,6 +12593,10 @@ Proof: `node_disks_unpolled_test.go`, `TestRecoveryAlertPreviewCountsWhatASaveWo
 (`StorageMeta.ConsumerIDs`) alongside the capped five-item `TopConsumers()` summary. Monitoring polling,
 storage collection, and alert evaluation are unchanged.
 Proof: `internal/unifiedresources/views_test.go`, `internal/unifiedresources/storage_consumers_test.go`.
+
+A VM's disk volumes come from the same cached configuration read as its network placement and passthrough
+devices, never from a request of their own. CD-ROM, cloud-init and detached (`unusedN`) volumes are left out.
+Proof: `internal/monitoring/guest_nic_config_test.go`.
 
 ### Each Proxmox guest switch applies on its own (30 December 2026)
 

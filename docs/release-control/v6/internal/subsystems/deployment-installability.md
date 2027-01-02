@@ -96,6 +96,15 @@ age-based executable cache. The fake-compiler development case in
 unreachable-host refusal before service or deployment effects, checking ARMv6
 target and release stamp coherence. This is source recipe evidence only.
 
+### Webhook receipt decoding in server builds
+
+The server imports `sigs.k8s.io/json` directly to reject duplicate fields
+in webhook confirmations. Keep the existing module version and checksums.
+A build with `-mod=readonly` must resolve the decoder without relying on a
+transitive dependency of the Kubernetes client. The notification test
+`TestWebhookShortResponseNeedsACompleteServiceReceipt` checks that a
+conflicting reply cannot stop a retry.
+
 ### Bounded public Go patch graph (3 November 2026)
 
 The managed public graph advances go-jose to 4.1.7, Prometheus common to
@@ -3691,10 +3700,13 @@ Tokens and hostnames never establish CPU or installed-executable identity.
    `pulse-v<version>.tar.gz` stays complete for offline use, and
    `install.sh --archive` installs the server for the host's platform from it, after a disk space
    check that grows with the archive. `validate-release.sh` requires every bare agent file and the
-   server binaries in the complete archive. Pro archives stay
-   complete unless the Pro build sets
-   `PULSE_RELEASE_PLATFORM_ONLY_PRO_ARCHIVES=true` and gives its image build a
-   complete archive of the same agents.
+   server binaries in the complete archive. Pro archives also carry
+   their own platform's agent only: from v6.13.0 the Pro build
+   sets `PULSE_RELEASE_PLATFORM_ONLY_PRO_ARCHIVES=true` and gives its image build a
+   complete archive of the same agents. Without that setting they stay complete.
+   A Pro server without GitHub access adds other agents from the public complete
+   archive, never by installing it. The v6.13.0 notes and `UNIFIED_AGENT.md`
+   say so. The notes link to the guide of a published version, not to main.
    Container qualification must consume the verified immutable candidate
    archives through `scripts/prepare-release-container-context.sh`, assemble
    the prebuilt runtime, agent, and provider control-plane targets without
@@ -7204,9 +7216,12 @@ compiler so local, exact-candidate, provider control-plane, and container builds
 cannot silently reintroduce the vulnerable runtime.
 The frontend development-tool dependency boundary must retain patched Vitest
 and mocker versions at or above `4.1.11`, with the V8 coverage provider matched
-to the runner, and a `js-yaml` override at or above `4.3.2`. These floors prevent
-reintroducing redirect-mock file reads (GHSA-82fw-gwwq-j7x9) and empty-merge CPU
-exhaustion (GHSA-2883-xcg3-v3hh) through the locked development graph. The
+to the runner, which prevents reintroducing redirect-mock file reads
+(GHSA-82fw-gwwq-j7x9). `js-yaml` must stay out of the locked graph: no tool needs
+it, and its advisories (GHSA-2883-xcg3-v3hh, GHSA-2xrw-5p2q-h55j) then cannot
+recur. Every `ws` copy must be at or above `8.23.4`, every `minimatch` copy at or
+above `11.0.25`, and every `@isaacs/nonrecursive-glob-match` copy at or above
+`1.1.11`. The
 `frontend-modern/src/security/__tests__/dependencySecurity.test.ts` proof must
 check manifest floors and all installed lockfile copies, including nested
 copies; a successful production build alone does not establish this property.
@@ -7743,6 +7758,9 @@ telemetry exports only that record at schema v18. An update discovery failure
 that records nothing is a regression, because a failed check never reaches the
 update history and is otherwise invisible in the fleet (#2285). Proof:
 `internal/updates/issue2285_update_check_observation_test.go`.
+`UpdateCheckFailureMessage` turns that same category into the fixed sentence
+the settings page shows. It never includes the error text, which can name a
+private update server or carry a remote response.
 The observation describes installability, not merely version ordering. Positive
 release fixtures must include the exact server archive; a newer release that
 lacks that archive is not offered and records `metadata_error`, rather than
@@ -8140,6 +8158,18 @@ the root installer's local sensor-proxy cleanup;
 `scripts/installtests/uninstall_sensor_proxy_test.go` and
 `scripts/release_control/ssh_host_key_policy_test.py` own the standalone
 helper's trust and behavior proof.
+The agent installer's systemd path retires only the v4
+`pulse-sensor-proxy-selfheal` timer, service and script, which otherwise keep
+rerunning the old installer. If either unit is a symlink or an empty file,
+leave the whole set alone, even if the other unit is missing. This preserves
+administrator masks before any systemd call or file removal.
+The installer must not stop an in-progress repair or change
+`pulse-sensor-proxy.service`, the `pulse-sensor-cleanup` units, proxy
+configuration, LXC configuration or SSH keys. Failure to retire the timer warns
+without failing the agent install. The root `install.sh` does not do this: on a
+Proxmox host it only creates a new container. Agent self-update does not run
+the installer, so it does not retire the timer either.
+`scripts/installtests/sensor_proxy_selfheal_test.go` is the owned proof.
 That same server-installer boundary also owns release trust fail-closed: the
 root `install.sh`, its generated update helper, and
 `scripts/pulse-auto-update.sh` must verify downloaded release tarballs and
@@ -9373,7 +9403,19 @@ the entry already carries is kept. Update History must not show a stale
 journal is not rewritten at startup, and the next history rewrite persists the
 settled status. The interrupted message names no update stage, so update
 telemetry counts the attempt as a failure of category `interrupted` rather than
-attributing it to a step it cannot prove. Running two Pulse servers against
+attributing it to a step it cannot prove.
+
+One kind of unfinished update is reported as `success` instead. Updaters before
+v6.12.0 scheduled the restart before recording the result, so an installed
+update could be left `in_progress`, and v6.12.0 then reported it as failed and
+withheld its rollback. An update entry with no result, or with the `interrupted`
+code, is successful only when it recorded a backup, changes the version, and its
+target is the version that ran next: the following entry's `version_from`, or
+the running version for the newest entry. A rollback, a retry from the old
+version and a same-version runtime switch stay interrupted. Proof:
+`TestUpdateHistoryReportsAnInstalledUpdateWithoutAResultAsSuccessful`.
+
+Running two Pulse servers against
 one data directory is unsupported and outside this rule. The proof surface is
 `internal/updates/history_interrupted_test.go` and
 `TestHandleListUpdateHistoryReportsAttemptStoppedByRestartAsInterrupted` in
@@ -10082,6 +10124,13 @@ enforces `ArtifactResponse` `<Issuer>` in test fixtures and preserves Pulse's
 non-blank `NameID` requirement before spending `AuthnRequest`s; `go-security`
 still proposes any advisory fix.
 
+`github.com/russellhaering/goxmldsig` checks the signatures on those SAML
+messages, so its minor/patch proposals also belong to `go-saml` and are excluded
+from `go-minor-patch`. Dependabot PR #8053 bundled v1.6.1 -> v1.6.2 with a
+gopsutil metrics patch under a title that named neither, so a sign-in change
+could have been reviewed as a routine update and the metrics patch had to wait
+for sign-in review.
+
 `k8s.io/*` minor/patch proposals (`k8s.io/api`, `k8s.io/apimachinery`,
 `k8s.io/client-go`) likewise sit together in `go-kubernetes` and are excluded
 from `go-minor-patch`. Dependabot PR #7182 (head `a66e176fd5`) bundled
@@ -10094,13 +10143,21 @@ stdlib JSON tests (`TestBroadcastDirectJSONEncodersMatchStdlib`,
 `TestClient_GetNodeStatus_PreservesTypeError`) and stalling the other 14
 updates. Keeping `k8s.io/*` in `go-kubernetes` lets those coupled modules move
 with a governed Go toolchain upgrade when `GO_BUILD_INPUTS` advances, while
-leaving `go-minor-patch` free to land Go 1.26.12-compatible updates. This is
-review isolation, not a pin or ignore: `go-security` still covers `k8s.io/*`.
+leaving `go-minor-patch` free to land Go 1.26.12-compatible updates.
+
+Isolation alone left Dependabot PR #7194 proposing v0.38.0 again after changes
+to `go.mod` or `.github/dependabot.yml` on `main`. Its seven revisions from 26
+December to 1 January all failed, and each ran the full native agent suite. Kubernetes minor version updates are
+therefore ignored while `go.mod` is below Go 1.27. Patch updates stay in
+`go-kubernetes`, and `go-security` still covers `k8s.io/*`. The change that moves
+`go.mod` to Go 1.27 must remove the ignore; the configuration test fails until it
+does.
 
 `scripts/tests/test_dependabot_config.py`, run by `scripts/tests/run.sh`, checks
 the disjoint groups against the SQLite/libc and Prometheus combination seen in
-PR #3178, the crewjam/saml split from PR #6974 (with go-oidc and goxmldsig still
-in `go-minor-patch`), the `k8s.io/*` split from PR #7182 (with `moby/moby/client`
+PR #3178, the crewjam/saml split from PR #6974 (with go-oidc still in
+`go-minor-patch`), the goxmldsig split from PR #8053 (with gopsutil still in
+`go-minor-patch`), the `k8s.io/*` split from PR #7182 (with `moby/moby/client`
 still in `go-minor-patch`), the remaining modernc runtime family and other Go
 patches. It also checks unchanged security coverage and individual major
 updates. This static configuration proof does not establish that GitHub has
@@ -10111,8 +10168,8 @@ qualification.
 
 Dependabot's `/frontend-modern` minor/patch version proposals keep `solid-js`
 and `vite-plugin-solid` together in `npm-ui-solid` and exclude them from
-`npm-ui-minor-patch`, with `/frontend-modern`'s `open-pull-requests-limit` set
-to `2` so the two version-update groups do not block each other. Dependabot PR
+`npm-ui-minor-patch`. `/frontend-modern`'s `open-pull-requests-limit` is `3`, one
+for each version-update group, so the groups do not block each other. Dependabot PR
 #7026 (head `e934cdc361`) bundled `solid-js` 1.9.17 -> 1.9.21 and
 `vite-plugin-solid` 2.11.14 -> 2.11.17 with 16 unrelated UI updates
 (`dompurify`, `marked`, `tailwindcss`, `eslint`, `@typescript-eslint/*`,
@@ -10136,6 +10193,20 @@ verifies the disjoint `npm-ui-solid` and `npm-ui-minor-patch` routing, the
 unchanged `npm-ui-security` coverage, and the bounded `open-pull-requests-limit`.
 This static configuration proof does not establish that GitHub has regenerated
 PR #7026 or that any regenerated dependency graph has passed runtime CI.
+
+`marked` minor/patch proposals sit alone in `npm-ui-markdown`. `marked` and
+`dompurify` make up the `vendor-ai` bundle. In Dependabot PR #8043, `marked`
+18.4.5 was the only shipped package that changed; it took that bundle to
+36.72 kB against its 34.82 kB limit and held the development-only
+`typescript-eslint` 8.79.0 and `jscpd` 5.5.0 updates. Those two updates are
+taken with `marked` still locked at 18.4.4, so the shipped libraries and the size
+limit are unchanged. A later `marked` update needs its own size decision and a
+check of sanitised Assistant and release-note rendering. `npm-ui-security` still
+covers `marked`.
+
+`@testing-library/jest-dom` majors are ignored for version updates, like the
+Vitest pair: 8.0.0 (PR #8044) requires Vitest 5, and the repository uses
+Vitest 4. Choose the next jest-dom major as part of a Vitest change.
 
 ### Governed dependency floors for the go-minor-patch group
 
@@ -10837,6 +10908,13 @@ The Proxmox token error checks in `install.sh` give `grep -q` a here-string, nev
 pipe. With `pipefail`, a match on the first of several lines could count as a miss, and the
 installer then skipped adding the node. Proof: `TestRootInstallTokenErrorChecksFindEarlyMatches`.
 
+### Release note for provider control planes (28 December 2026)
+
+`docs/releases/RELEASE_NOTES_UNRELEASED.md` asks providers who run their own control plane to
+update it to v6.13.0 soon. The steps in `docs/MSP.md` don't change. The note links to the v6.12.0
+copy of them, because relative links break in a release body. Proof: `docsLinks.test.ts` and
+`render_release_body_test.py`.
+
 ### Release notes for agent limits and TrueNAS over http (27 December 2026)
 
 `docs/releases/RELEASE_NOTES_UNRELEASED.md` says that TrueNAS connections without HTTPS now show
@@ -10849,6 +10927,15 @@ with the version it names. Installers and updates need no change. Proof: `docsLi
 `docs/releases/RELEASE_NOTES_UNRELEASED.md` says which Proxmox and email connections now follow an
 organization's address limits, that these use no web proxy, and that existing connections keep
 working. Installers and updates need no change. Proof: `docsLinks.test.ts`. The note sits under a heading that names v6.13.0.
+
+### Release note for hosted suspensions (27 December 2026)
+
+`docs/releases/RELEASE_NOTES_UNRELEASED.md` tells people who host Pulse for other organizations that
+only the service's administrator can suspend one or lift a suspension, and that scripts must sign in
+instead of using a token. Installers and updates need no change. It tells people who run the control
+plane to update that first and check `suspension list`, and `docs/MSP.md` gives the commands and says
+that pages already open stop updating soon after a suspension.
+Proof: `docsLinks.test.ts`.
 
 ### What's New names the new pages (27 December 2026)
 

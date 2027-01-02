@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rcourtman/pulse-go-rewrite/internal/alerts/reducer"
 	alertspecs "github.com/rcourtman/pulse-go-rewrite/internal/alerts/specs"
 	"github.com/rcourtman/pulse-go-rewrite/internal/models"
 	"github.com/rcourtman/pulse-go-rewrite/internal/unifiedresources"
@@ -204,26 +205,18 @@ func (m *Manager) dropPendingPMGMetricRuns(pmgID string, keepConnectivity bool, 
 	connSpecID := canonicalConnectivitySpecID(pmgID)
 	connStateID := canonicalConnectivityStateID(pmgID)
 	m.mu.Lock()
-	if m.core != nil {
-		m.core.DropPendingForResourceMatching(pmgID, func(subKey string) bool {
-			if keepConnectivity && subKey == connSpecID {
-				return false
-			}
-			return !isIndependentResourcePendingSpec(pmgID, subKey)
-		})
-	}
-	intentChanged := false
-	for key, pending := range m.intentPending {
-		if pending.ResourceID != pmgID || pending.Signal == string(AlertIntentSignalAvailability) {
-			continue
-		}
-		if keepConnectivity && key == connStateID {
-			continue
-		}
-		if m.clearIntentPendingNoLock(key) {
-			intentChanged = true
-		}
-	}
+	_, intentChanged := m.dropPendingRunsNoLock(
+		func(incident reducer.Incident) bool {
+			return incident.ResourceID == pmgID &&
+				!(keepConnectivity && incident.Key == connSpecID) &&
+				!isIndependentResourcePendingSpec(pmgID, incident.Key)
+		},
+		func(key string, pending IntentPendingState) bool {
+			return pending.ResourceID == pmgID &&
+				pending.Signal != string(AlertIntentSignalAvailability) &&
+				!(keepConnectivity && key == connStateID)
+		},
+	)
 	m.mu.Unlock()
 	if intentChanged {
 		m.saveActiveAlertsAsync(saveReason)
@@ -289,6 +282,30 @@ func pmgQueueMetricEvaluable(complete bool, value, warning, critical int) bool {
 	return warning > 0 && value >= warning
 }
 
+func pmgQuarantineGrowthOff(defaults PMGThresholdConfig) bool {
+	return (defaults.QuarantineGrowthWarnPct <= 0 || defaults.QuarantineGrowthWarnMin <= 0) &&
+		(defaults.QuarantineGrowthCritPct <= 0 || defaults.QuarantineGrowthCritMin <= 0)
+}
+
+func pmgSpecDisabledByDefaults(specID string, defaults PMGThresholdConfig) bool {
+	switch {
+	case strings.HasSuffix(specID, "-queue-total"):
+		return defaults.QueueTotalWarning <= 0 && defaults.QueueTotalCritical <= 0
+	case strings.HasSuffix(specID, "-queue-deferred"):
+		return defaults.DeferredQueueWarn <= 0 && defaults.DeferredQueueCritical <= 0
+	case strings.HasSuffix(specID, "-queue-hold"):
+		return defaults.HoldQueueWarn <= 0 && defaults.HoldQueueCritical <= 0
+	case strings.HasSuffix(specID, "-oldest-message"):
+		return defaults.OldestMessageWarnMins <= 0 && defaults.OldestMessageCritMins <= 0
+	case strings.HasSuffix(specID, "-quarantine-spam"):
+		return defaults.QuarantineSpamWarn <= 0 && defaults.QuarantineSpamCritical <= 0 && pmgQuarantineGrowthOff(defaults)
+	case strings.HasSuffix(specID, "-quarantine-virus"):
+		return defaults.QuarantineVirusWarn <= 0 && defaults.QuarantineVirusCritical <= 0 && pmgQuarantineGrowthOff(defaults)
+	default:
+		return false
+	}
+}
+
 func pmgAlertResolvedByDefaults(alert *Alert, defaults PMGThresholdConfig) bool {
 	specID := alert.CanonicalSpecID
 	if specID == "" {
@@ -312,9 +329,7 @@ func pmgAlertResolvedByDefaults(alert *Alert, defaults PMGThresholdConfig) bool 
 		if alert.Type == "quarantine-virus" {
 			warn, crit = defaults.QuarantineVirusWarn, defaults.QuarantineVirusCritical
 		}
-		growthOff := (defaults.QuarantineGrowthWarnPct <= 0 || defaults.QuarantineGrowthWarnMin <= 0) &&
-			(defaults.QuarantineGrowthCritPct <= 0 || defaults.QuarantineGrowthCritMin <= 0)
-		if !growthOff && (strings.Contains(alert.Message, "quarantine growing") || alert.Value <= 0) {
+		if !pmgQuarantineGrowthOff(defaults) && (strings.Contains(alert.Message, "quarantine growing") || alert.Value <= 0) {
 			return false
 		}
 	default:
@@ -530,7 +545,7 @@ func (m *Manager) checkPMGOldestMessage(pmg models.PMGInstance, defaults PMGThre
 
 	if oldestAge == 0 {
 		// At this point even the oldest possible message is below threshold.
-		m.clearAlert(buildCanonicalStateID(pmg.ID, alertID))
+		m.clearDisabledSpecAlert(pmg.ID, alertID, buildCanonicalStateID(pmg.ID, alertID), "pmg oldest message cleared")
 		return
 	}
 
@@ -592,7 +607,7 @@ func (m *Manager) evaluatePMGNodeQueueAlert(pmg models.PMGInstance, nodeName, me
 		return
 	}
 	if (scaledCrit <= 0 || observed < scaledCrit) && (scaledWarn <= 0 || observed < scaledWarn) {
-		m.clearAlert(buildCanonicalStateID(pmg.ID, alertID))
+		m.clearDisabledSpecAlert(pmg.ID, alertID, buildCanonicalStateID(pmg.ID, alertID), "pmg node queue cleared")
 		return
 	}
 
@@ -714,7 +729,7 @@ func (m *Manager) evaluatePMGNodeQueueAge(pmg models.PMGInstance, nodeName strin
 	// only if the whole observed range is below both configured thresholds.
 	if belowWarning(oldestMinutes) && belowCritical(oldestMinutes) {
 		if bounded && belowWarning(maxAgeMinutes) && belowCritical(maxAgeMinutes) {
-			m.clearAlert(buildCanonicalStateID(pmg.ID, alertID))
+			m.clearDisabledSpecAlert(pmg.ID, alertID, buildCanonicalStateID(pmg.ID, alertID), "pmg node oldest message cleared")
 		}
 		return
 	}

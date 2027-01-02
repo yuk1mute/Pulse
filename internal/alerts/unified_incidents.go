@@ -112,6 +112,7 @@ func (m *Manager) SyncUnifiedResourceIncidents(resources []unifiedresources.Reso
 	}()
 	enabled := m.config.Enabled
 	eligibleConditions := make(map[string]struct{}, len(candidates))
+	var pendingMetaByKey map[string]unifiedIncidentPendingMeta
 	if enabled {
 		for _, c := range candidates {
 			observedConditions[c.storageKey] = struct{}{}
@@ -138,6 +139,17 @@ func (m *Manager) SyncUnifiedResourceIncidents(resources []unifiedresources.Reso
 			}
 			eligibleConditions[c.storageKey] = struct{}{}
 			desired[c.storageKey] = c.alert
+			if alertMetadataInt(c.alert, "confirmationsRequired") > 1 {
+				if pendingMetaByKey == nil {
+					pendingMetaByKey = make(map[string]unifiedIncidentPendingMeta)
+				}
+				typeKey, _ := unifiedIncidentPolicyTypeKey(c.resource, c.incident.Provider)
+				pendingMetaByKey[c.storageKey] = unifiedIncidentPendingMeta{
+					resourceID:     c.resource.ID,
+					typeKey:        typeKey,
+					isAvailability: c.incident.Provider == string(unifiedresources.SourceAvailability),
+				}
+			}
 		}
 	}
 	clearIncident := func(storageKey string) {
@@ -195,9 +207,14 @@ func (m *Manager) SyncUnifiedResourceIncidents(resources []unifiedresources.Reso
 
 	for storageKey, alert := range desired {
 		if existing, exists := m.getActiveAlertNoLock(storageKey); exists && existing != nil {
-			delete(m.unifiedIncidentConfirmations, storageKey)
-			delete(m.unifiedIncidentFirstSeen, storageKey)
+			m.clearUnifiedIncidentPendingNoLock(storageKey)
 			delete(m.unifiedIncidentRecoveries, storageKey)
+			continue
+		}
+		nodeNotReady := alertMetadataString(alert, "incidentCode") == unifiedresources.KubernetesNodeNotReadyIncidentCode
+		if nodeNotReady && m.nodeNotReadyExplainedNoLock(resourcesByID[unifiedresources.CanonicalResourceID(alert.ResourceID)]) {
+			m.clearUnifiedIncidentPendingNoLock(storageKey)
+			delete(desired, storageKey)
 			continue
 		}
 		required := alertMetadataInt(alert, "confirmationsRequired")
@@ -207,23 +224,28 @@ func (m *Manager) SyncUnifiedResourceIncidents(resources []unifiedresources.Reso
 		if _, ok := m.unifiedIncidentFirstSeen[storageKey]; !ok {
 			m.unifiedIncidentFirstSeen[storageKey] = alert.StartTime
 		}
+		if meta, ok := pendingMetaByKey[storageKey]; ok {
+			if m.unifiedIncidentPendingMeta == nil {
+				m.unifiedIncidentPendingMeta = make(map[string]unifiedIncidentPendingMeta)
+			}
+			m.unifiedIncidentPendingMeta[storageKey] = meta
+		}
 		m.unifiedIncidentConfirmations[storageKey]++
-		if m.unifiedIncidentConfirmations[storageKey] < required {
+		if m.unifiedIncidentConfirmations[storageKey] < required ||
+			nodeNotReady && alert.LastSeen.Sub(m.unifiedIncidentFirstSeen[storageKey]) < kubernetesNotReadyGrace {
 			delete(desired, storageKey)
 			continue
 		}
 		if firstSeen := m.unifiedIncidentFirstSeen[storageKey]; !firstSeen.IsZero() {
 			alert.StartTime = firstSeen
 		}
-		delete(m.unifiedIncidentConfirmations, storageKey)
-		delete(m.unifiedIncidentFirstSeen, storageKey)
+		m.clearUnifiedIncidentPendingNoLock(storageKey)
 	}
 	for storageKey := range m.unifiedIncidentConfirmations {
 		if _, eligible := eligibleConditions[storageKey]; eligible {
 			continue
 		}
-		delete(m.unifiedIncidentConfirmations, storageKey)
-		delete(m.unifiedIncidentFirstSeen, storageKey)
+		m.clearUnifiedIncidentPendingNoLock(storageKey)
 	}
 
 	m.dropRepeatedPBSDatastoreErrorsNoLock(desired)
@@ -251,7 +273,7 @@ func (m *Manager) SyncUnifiedResourceIncidents(resources []unifiedresources.Reso
 			continue
 		}
 		resource, resourceObserved := resourcesByID[unifiedresources.CanonicalResourceID(alert.ResourceID)]
-		if vmHaltUndecided(alert, resource) || availabilityIncidentUndecided(alert, resource) ||
+		if vmHaltUndecided(alert, resource) || nodeReadinessUndecided(alert, resource) || availabilityIncidentUndecided(alert, resource) ||
 			(!resourceObserved && m.unifiedIncidentAwaitsFirstObservationNoLock(alert)) {
 			delete(m.unifiedIncidentRecoveries, storageKey)
 			alert.HeldAt = m.now()
@@ -331,13 +353,20 @@ func (m *Manager) SyncUnifiedResourceIncidents(resources []unifiedresources.Reso
 			newlyIndependent := previouslySupported[storageKey] &&
 				!isSupportedInfrastructureSymptom(existing) && existing.LastNotified == nil
 			becameCritical := oldLevel != existing.Level && existing.Level == AlertLevelCritical
+			if oldLevel != existing.Level {
+				m.owedRiseNoLock(existing, storageKey, true)
+				m.saveActiveAlertsAsync("unified incident severity changed")
+			}
+			if newlyIndependent {
+				m.holdNotificationNoLock(storageKey)
+			}
 			notificationReason := "critical-escalation"
 			if newlyIndependent {
 				notificationReason = "supported-primary-ended"
 			}
 			if (newlyIndependent || becameCritical) && !existing.Acknowledged &&
 				m.allowNotificationByRateLimit(storageKey, existing, notificationReason, &dispatchLogs) {
-				m.dispatchAlertLocked(existing, false, &dispatchLogs)
+				m.dispatchRateLimitedWithAsyncNoLock(storageKey, existing, false, &dispatchLogs)
 			}
 			continue
 		}
@@ -351,8 +380,40 @@ func (m *Manager) SyncUnifiedResourceIncidents(resources []unifiedresources.Reso
 		}
 		m.recentAlerts[canonicalTrackingKeyForAlert(alert)] = alert
 		historyLogs = append(historyLogs, m.historyManager.addAlertWithDeferredLog(*alert, false))
+		m.saveActiveAlertsAsync("unified incident create")
 		m.recordAlertEventWithDiagnostics(eventlog.TypeFired, alert, storageKey, "unified-incident", alert.Message, nil, &dispatchLogs)
 		m.dispatchAlertLocked(alert, false, &dispatchLogs)
+	}
+}
+
+func (m *Manager) clearUnifiedIncidentPendingNoLock(storageKey string) {
+	delete(m.unifiedIncidentConfirmations, storageKey)
+	delete(m.unifiedIncidentFirstSeen, storageKey)
+	delete(m.unifiedIncidentPendingMeta, storageKey)
+}
+
+func unifiedIncidentPolicyTypeKey(resource unifiedresources.Resource, provider string) (string, bool) {
+	if provider == string(unifiedresources.SourceK8s) && resource.Type == unifiedresources.ResourceTypeAgent {
+		// The machine's agent is shown as one resource with its node, but only
+		// Kubernetes speaks here, so the Kubernetes switch decides.
+		return "k8s-node", false
+	}
+	if alertType, hasUnifiedType := unifiedAlertResourceType(resource); hasUnifiedType {
+		return alertType, true
+	}
+	switch resource.Type {
+	case unifiedresources.ResourceTypeStorage, unifiedresources.ResourceTypePhysicalDisk, unifiedresources.ResourceTypeCeph:
+		return "storage", false
+	case unifiedresources.ResourceTypePBS:
+		return "pbs", false
+	case unifiedresources.ResourceTypeVM, unifiedresources.ResourceTypeSystemContainer:
+		return "vm", false
+	case unifiedresources.ResourceTypeAgent:
+		return "agent", false
+	case unifiedresources.ResourceTypeAppContainer:
+		return "app-container", false
+	default:
+		return "", false
 	}
 }
 
@@ -362,36 +423,10 @@ func (m *Manager) unifiedIncidentDisabledByPolicyNoLock(resource unifiedresource
 		return true
 	}
 	isAvailability := incident.Provider == string(unifiedresources.SourceAvailability)
-	alertType, hasUnifiedType := unifiedAlertResourceType(resource)
-	if !isAvailability {
-		if hasUnifiedType {
-			if allDisabled, _ := m.alertPolicyTypeSwitchesNoLock(alertType); allDisabled {
-				return true
-			}
-		}
-		nativeType := ""
-		switch resource.Type {
-		case unifiedresources.ResourceTypeStorage, unifiedresources.ResourceTypePhysicalDisk, unifiedresources.ResourceTypeCeph:
-			nativeType = "storage"
-		case unifiedresources.ResourceTypePBS:
-			nativeType = "pbs"
-		case unifiedresources.ResourceTypeVM, unifiedresources.ResourceTypeSystemContainer:
-			if !hasUnifiedType {
-				nativeType = "vm"
-			}
-		case unifiedresources.ResourceTypeAgent:
-			if !hasUnifiedType {
-				nativeType = "agent"
-			}
-		case unifiedresources.ResourceTypeAppContainer:
-			if !hasUnifiedType {
-				nativeType = "app-container"
-			}
-		}
-		if nativeType != "" {
-			if allDisabled, _ := m.alertPolicyTypeSwitchesNoLock(nativeType); allDisabled {
-				return true
-			}
+	typeKey, hasUnifiedType := unifiedIncidentPolicyTypeKey(resource, incident.Provider)
+	if !isAvailability && typeKey != "" {
+		if allDisabled, _ := m.alertPolicyTypeSwitchesNoLock(typeKey); allDisabled {
+			return true
 		}
 	}
 	if hasUnifiedType {
@@ -409,7 +444,7 @@ func (m *Manager) unifiedIncidentDisabledByPolicyNoLock(resource unifiedresource
 			containerID = strings.TrimSpace(resource.Docker.ContainerID)
 		}
 		containerName := unifiedIncidentResourceName(resource)
-		if !isAvailability && (m.dockerContainerResourceMutedNoLock(resourceID) ||
+		if !isAvailability && (m.config.DisableAllDockerHosts || m.dockerContainerResourceMutedNoLock(resourceID) ||
 			(hostID != "" && m.config.DockerMutedContainerHosts[hostID]) ||
 			matchesDockerIgnoredPrefix(containerName, containerID, m.config.DockerIgnoredContainerPrefixes)) {
 			return true
@@ -660,6 +695,12 @@ func unifiedIncidentAlert(resource unifiedresources.Resource, incident unifiedre
 		StartTime:    startTime,
 		LastSeen:     now,
 		Metadata:     unifiedIncidentMetadata(resource, incident, alertType),
+	}
+	if incident.Provider == string(unifiedresources.SourceK8s) && resource.Kubernetes != nil {
+		// Lets the alert close when its node or cluster is gone.
+		alert.Instance = resource.Kubernetes.ClusterName
+		alert.Connection = kubernetesConnectionPrefix + resource.Kubernetes.ClusterID
+		alert.Metadata[alertPlatformTypeKey] = unifiedAlertPlatformType("k8s-node")
 	}
 	if availability := unifiedresources.AvailabilityCheckByTargetID(resource, incident.NativeID); availability != nil && availability.Evidence != nil {
 		alert.Evidence = []operationaltrust.EvidenceEnvelope{

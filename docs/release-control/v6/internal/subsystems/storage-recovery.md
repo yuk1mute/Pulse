@@ -226,6 +226,14 @@ identity.
 agent adapter. They are empty on every storage, backup and recovery resource
 and change no storage or recovery projection, clone path or identity.
 
+### A machine in warning keeps its agent's disk readings (1 January 2027)
+
+`K8sData.Ready` in `internal/unifiedresources/types.go` is a pointer, set only on
+Kubernetes nodes, and changes no storage or recovery projection or identity. A
+node that isn't ready is a warning, though, and a linked machine in warning used
+to drop out of the guest poller. Its VM or container now keeps the filesystem
+readings of the agent inside it until that agent's own lease ends.
+
 ### Unknown saved sessions retain bytes, not automatic authority
 
 After an unread or undecodable session inventory, the next session save retains
@@ -3583,6 +3591,8 @@ shared API boundary, but it must not own router-level auth configuration reads.
 Those reads stay API/security-owned and must snapshot mutable auth credentials
 under `config.Mu.RLock()` before storage-adjacent routes rely on the resulting
 session or API-token decision.
+Connection handlers likewise resolve an organization's configuration before they
+take `config.Mu`, so building its monitor cannot block those reads.
 Storage/recovery may also consume org-scoped session identity from the shared
 API boundary, but durable user IDs remain the authorization principal. Contact
 email may support display or legacy lookup only; storage and recovery surfaces
@@ -4973,6 +4983,10 @@ unchanged.
 unchanged. The route reads scheduler state only, so neither agent
 operations nor storage and backup recovery change.
 
+Role writes in `internal/api/access_control_handlers.go` now refuse an ID that is
+in use and say why a change was rejected. Roles and assignments keep their stored
+form, and recovery of role administration is unchanged.
+
 Loopback trust in `internal/api/loopback_trust.go` gates authentication
 recovery, not storage or backup recovery. Requiring a local `Host` and a
 same-origin or non-browser request opens no storage, backup or restore path, and
@@ -5678,6 +5692,8 @@ Server update-check freshness changes observation only. A refreshed availability
 result or an omitted publication date does not create a backup, perform rollback
 or establish recovery success. Existing update history and recovery authority
 remain independent of GET /api/updates/check.
+The reason given for a failed check describes release lookup only and says
+nothing about backup or recovery state.
 
 
 ### TrueNAS workflows hydrate only their owning inventory
@@ -6683,8 +6699,10 @@ alert state carries a headline from the most severe, most recent open alert
 (`describeStorageAlertHeadline` in `storageRowAlertPresentation.ts`), using the
 alert engine's `forecastDaysToFull` metadata ("Full in ~N days"), the crossed
 usage limit, or the alert message, with a compact form for the phone layouts,
-and the State cell shows it in place of the plain online label. This reads
-existing alert truth only: it adds no storage polling, forecast computation,
+and the State cell shows it in place of the plain online label. Only a
+confirmed offline host quiets its storage rows (`buildStorageNodeOnlineByLabel`):
+a host in warning, often because of that same storage, keeps the highlight and
+reason. This reads existing alert truth only: it adds no storage polling, forecast computation,
 or alert lifecycle.
 Storage physical-disk requirements copy now consumes the shared
 `frontend-modern/src/utils/infrastructureSettingsPresentation.ts` Settings
@@ -8958,6 +8976,11 @@ is in `applyLicensedFeatureConfigSnapshot`
 (`pkg/server/telemetry_licensed_features.go`), pinned by
 `TestApplyLicensedFeatureConfigSnapshot_CountsScheduledReportingAndProfiles`.
 
+Agent profile writes in `internal/api/config_profiles.go` now record their author
+and refuse missing or looping parents, blank names and intervals under one second.
+Saved profiles keep their stored form and are not rewritten, so an existing
+backup restores as before.
+
 ### Single-resource report AI narration requires POST
 
 `internal/api/metrics_reporting_handlers.go` now accepts `POST` with a JSON
@@ -10776,6 +10799,29 @@ choices, stored recovery data and saved connections do not change.
 ephemeral test-send error responses without changing persisted configuration
 files, notification queue storage, backup archives, or recovery restore paths.
 
+Test sends derive the optional `connectionIssue` from the transport error. Saved rehearsals read it from the latest attempt in `notification_audit` only when that attempt failed with `connectivity`. Cancelling a pending retry preserves the evidence. `TestRehearsalKeepsTheInterruptedReplyAfterRecovery` covers this read of the existing column. No restore or migration is required.
+
+Webhook history is kept in memory and is empty after a restart. `notification_audit` is still the saved record of each attempt. No restore or migration is required.
+
+For a partially accepted email, the existing successful audit and its fallback retain `rejected` without the recipient list or mail server reply. This acknowledgement still prevents a second send after restart. `TestPartialEmailRetainsRefusalWhenAcknowledgementNeedsASecondWrite` covers the fallback and `TestRehearsalReportsRefusedAddressesAndKeepsRecoveryAfterRestart` checks the saved result.
+
+For partial email delivery, `email_recipients` stores accepted positions in the sorted list of distinct mailboxes in `notification_delivery_facts`, `notification_delivery_receipts` and pending recoveries in `notification_queue`. The empty default keeps older rows valid. Store no mailbox strings in this field. Preserve it when splitting a queued group. See `TestEmailReceiptRestoresAcceptedAddressesBeforeSettlement` and `TestEmailReceiptUpgradesWithoutChangingEarlierDelivery`.
+
+Store the rejected SMTP step per attempt in `notification_audit.email_refusal`. The default empty string preserves existing rows without inferring a command from error text. See `TestGetDeliveryLogUpgradesWithoutGuessingAtOldErrors` and `TestGetDeliveryLogKeepsTheEmailRefusalAfterRestart`.
+
+On a confirmed delivery to the same destination, remove a stopped delivery warning from its failed group or cancel the empty row. Keep the other members, their operational links and the original audit history. This retirement uses existing queue states. See `TestReceiverRecoveryRetiresOnlyItsFailedDeliveryWarning`.
+
+A health check may snapshot a direct receipt before the queue sends its recovery. Check that the receipt is still current before writing it and serialize that write with retirement. A late health check cannot restore a consumed receipt. See `TestEmailReceiptClosesOnceAfterDirectDelivery` and `TestAlertSentWhileNothingCanBeSavedStillGetsItsRecovery`.
+
+After a refusal closes the connection before the message body, update
+`notification_queue.email_recipients` with the retry deadline. A waiting
+job uses `r` for a refused position, `0` for a mailbox that was never
+owed a recovery and `1` for an outstanding address. Only a successful
+send can establish a receipt, which still uses the original binary mask.
+See `TestEmailRefusalDisconnectKeepsRemainingRecipientsAcrossRestart`.
+
+A direct recovery has no queue row to finish its writes after a failure. Keep the receipt identity and success order in memory until removal succeeds. The limit prevents an old removal from consuming a newer firing. A restart while storage remains unwritable loses this record. See `TestDirectRecoveryPreservesLaterSuccessOnStorageRepair`.
+
 ### Proxmox Backups disabled collection truthfulness (20 December 2026)
 
 `ProxmoxBackupsTable.tsx`, `ProxmoxBackupsCoverageStrip.tsx`,
@@ -11341,10 +11387,25 @@ snapshot and storage reads through a connected agent keep their session, routes 
 Pulse carries a container's remediation lock to the container that replaced it. Storage and recovery
 resources are unchanged. Proof: `internal/api/patrol_updates_safety_test.go`.
 
+### Suspension ends open streams (27 December 2026)
+
+`orgOpenRevalidator` in `internal/api/org_access_policy.go` ends live reads (WebSocket,
+event streams and live container logs) of an organization that becomes suspended or
+pending deletion, for signed-in users and API tokens, within the usual recheck interval.
+New requests were already refused. Recovery data is kept and unchanged. The default organization and finished responses are
+unchanged. Proof: `TestSuspendingAnOrganizationEndsItsStreams` in `org_access_policy_test.go`.
+
 ### A started container must stay up (26 December 2026)
 
 Pulse no longer verifies the start of a container that keeps restarting. Storage and recovery actions
 are unchanged. Proof: `internal/api/docker_container_action_result_test.go`.
+
+### Suspension authority leaves recovery data alone (27 December 2026)
+
+- `internal/api/cloud_org_admin_auth.go` limits suspending a hosted organization and
+  lifting a suspension to the platform admin. A suspended organization keeps its
+  backup records and stored data, and only the platform admin can delete it, so its
+  owner cannot shorten the retention period. `billing_state_authz_test.go` proves that a refused request changes nothing.
 
 ### Backup connections keep an organization's address limits (27 December 2026)
 
@@ -11407,3 +11468,10 @@ at each event's own UTC timestamp via `cost.EstimateUsageUSDAt`, and `adaptPatro
 Persisted recovery-store schemas, checkpoints, and backup recovery posture are unchanged.
 Proof: `TestHandleExportAICostHistoryPricesEventsAtEventTimestamp`,
 `TestAdaptPatrolTurnUsagesPreservesResponseModel`.
+
+### Guest agent readings choice in saved connections (29 December 2026)
+
+`disableGuestAgentReads` is an optional boolean inside `nodes.enc`
+(`internal/config/config.go`, `Pulse#2439`). Records without it load as `false`, so no
+migration is needed. Backup archives and restore paths are unchanged. Verified by
+`TestPVEInstanceDisableGuestAgentReadsCopyMergeAndPersistence`.

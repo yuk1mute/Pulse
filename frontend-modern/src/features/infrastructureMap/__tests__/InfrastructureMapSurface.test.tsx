@@ -19,6 +19,7 @@ import type { Alert } from '@/types/api';
 import type { Resource } from '@/types/resource';
 import { InfrastructureMap } from '@/pages/InfrastructureMap';
 import { observeServerDateHeader, resetServerClockOffset } from '@/utils/relativeTimeClock';
+import { temperatureStore } from '@/utils/temperature';
 import { showError, showSuccess } from '@/utils/toast';
 import { formatBackupAge } from '../InfrastructureMapDrawer';
 import { EstateViewTabs } from '../EstateViewTabs';
@@ -2900,6 +2901,15 @@ describe('InfrastructureMapSurface spotlight, thermal/disk telemetry, and traffi
       inspector.textContent!.indexOf('Disks: 2× NVMe'),
     );
 
+    temperatureStore.setUnit('fahrenheit');
+    try {
+      expect(inspector).toHaveTextContent('118°F');
+      expect(inspector).toHaveTextContent('Disks: 2× NVMe · 4× HDD · max 111°F');
+      expect(screen.getByRole('group', { name: 'Infrastructure map' })).toHaveTextContent('118°F');
+    } finally {
+      temperatureStore.setUnit('celsius');
+    }
+
     // Open the network drawer to verify thermal and physical disk info in drawer rows.
     const networkPill = container.querySelector(
       '[data-map-inspect][aria-label^="Inspect network "]',
@@ -2910,6 +2920,14 @@ describe('InfrastructureMapSurface spotlight, thermal/disk telemetry, and traffi
     expect(drawerList).toHaveTextContent('48°C');
     expect(drawerList).toHaveTextContent('Disks: 2× NVMe · 4× HDD');
     expect(drawerList).toHaveTextContent('1 disk unhealthy');
+
+    temperatureStore.setUnit('fahrenheit');
+    try {
+      expect(drawerList).toHaveTextContent('118°F');
+      expect(drawerList.textContent).not.toContain('48°C');
+    } finally {
+      temperatureStore.setUnit('celsius');
+    }
   });
 
   it('renders proportional traffic bars in the Live traffic drawer scaled relative to the top talker', () => {
@@ -4817,10 +4835,14 @@ describe('Patrol on the map', () => {
 
   const warning = () => looked('vm-lan', 'attention', 'Check the disk on payroll-internal.');
 
+  const patrolKey = () =>
+    within(screen.getByRole('list', { name: 'Legend' })).queryByText('Patrol finding');
+
   it('keeps quiet rounds in the label and reacts to visible warnings without a sweep', async () => {
     const { container } = show();
     const tile = container.querySelector('[aria-label^="payroll-internal,"]')!;
     const quiet = () => {
+      expect(patrolKey()).toBeNull();
       expect(
         container.querySelector('[data-map-patrol], [data-patrol-sweep], [data-map-patrol-look]'),
       ).toBeNull();
@@ -4835,7 +4857,12 @@ describe('Patrol on the map', () => {
     expect(tile.getAttribute('aria-label')).toContain(
       'Patrol: Check the disk on payroll-internal.',
     );
-    expect(container.querySelectorAll('circle[data-map-patrol="attention"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-map-patrol="attention"] path')).toHaveLength(1);
+    const badge = container.querySelector('[data-map-patrol]')!;
+    const key = patrolKey()!;
+    for (const shape of ['rect', 'path']) {
+      expect(key.querySelector(shape)?.isEqualNode(badge.querySelector(shape))).toBe(true);
+    }
     const link = screen.getByRole('link', { name: 'Open Patrol' });
     expect(link).toHaveAttribute('href', '/patrol');
     expect(link.querySelector('svg')).toBeNull();
@@ -4856,6 +4883,7 @@ describe('Patrol on the map', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Hide names' }));
     expect(screen.queryByTestId('infrastructure-map-patrol')).toBeNull();
     expect(container.querySelector('[data-map-patrol="attention"]')).not.toBeNull();
+    expect(patrolKey()).toBeInTheDocument();
     const tile = container.querySelector('[aria-label*="Patrol needs attention"]')!;
     expect(tile).not.toHaveAttribute('href');
     fireEvent.pointerOver(tile);
@@ -4884,6 +4912,7 @@ describe('Patrol on the map', () => {
       await load([warning()]);
       const { container } = show(mode === 'Summary');
       expect(container.querySelectorAll('[data-map-patrol="attention"]')).toHaveLength(1);
+      expect(patrolKey()).toBeInTheDocument();
       expect(screen.queryByTestId('infrastructure-map-patrol')).toBeNull();
     },
   );

@@ -28,7 +28,7 @@ Pulse runs as a single Go binary with built-in SQLite history and no external da
 |---|---|---|
 | **CPU** | 1-2 vCPU | `amd64` and `arm64` (plus `armv7`, `armv6`, and `386` Linux archives), suitable for standard x86 hosts, mini PCs, and Raspberry Pi 4/5 class boards |
 | **Memory** | 1 GiB RAM | Fresh idle server uses ~55 MiB RSS and boots in a 512 MiB container. A typical multi-node homelab runs around 200-250 MiB RSS, leaving headroom for spikes and updates |
-| **Disk** | 4 GiB | The `pulse` binary is ~63 MiB, and the Community release archive for one platform is ~65 MiB compressed / ~160 MiB unpacked. Pulse Pro archives also bundle the agents for every platform (~300 MiB / ~800 MiB). Keep at least 1.2 GiB free for in-place upgrades and automatic config backups |
+| **Disk** | 4 GiB | The `pulse` binary is ~63 MiB, and the release archive for one platform is ~65 MiB compressed / ~160 MiB unpacked. Pulse Pro archives before v6.13.0 also bundle the agents for every platform (~300 MiB / ~800 MiB). Keep at least 1.2 GiB free for in-place upgrades and automatic config backups |
 
 For large multi-cluster estates, long metric or audit retention, or heavy AI Patrol usage, allocate more RAM and disk accordingly.
 
@@ -56,7 +56,7 @@ container:
 ```bash
 (
 set -e
-export PULSE_VERSION=v6.11.1
+export PULSE_VERSION=v6.12.0
 pulse_installer_dir="$(mktemp -d)"
 trap 'rm -rf "$pulse_installer_dir"' EXIT
 cd "$pulse_installer_dir"
@@ -97,7 +97,7 @@ docker run -d \
   -v pulse_data:/data \
   -e PULSE_DEPLOYMENT_METHOD=docker_run \
   --restart unless-stopped \
-  rcourtman/pulse:v6.11.1
+  rcourtman/pulse:v6.12.0
 ```
 
 Then open `http://<your-ip>:7655` and continue with
@@ -109,7 +109,7 @@ Create a `docker-compose.yml` file:
 ```yaml
 services:
   pulse:
-    image: ${PULSE_IMAGE:-rcourtman/pulse:v6.11.1}
+    image: ${PULSE_IMAGE:-rcourtman/pulse:v6.12.0}
     container_name: pulse
     restart: unless-stopped
     ports:
@@ -170,7 +170,7 @@ For Linux servers (VM or bare metal), use the official installer:
 ```bash
 (
 set -e
-export PULSE_VERSION=v6.11.1
+export PULSE_VERSION=v6.12.0
 pulse_installer_dir="$(mktemp -d)"
 trap 'rm -rf "$pulse_installer_dir"' EXIT
 cd "$pulse_installer_dir"
@@ -429,25 +429,36 @@ an updater snapshot alone is not a complete data backup. See
 |----------|---------|
 | **Docker / Compose** | Follow [Docker server updates](DOCKER.md#-updates) from the original deployment, selecting the exact image and updating only the Pulse service. |
 | **Kubernetes** | Follow [Helm update precautions](DEPLOYMENT_MODELS.md#kubernetes-helm) for the existing release, namespace, saved values and PVC; retain the chosen chart version and image edition. |
-| **Systemd / Proxmox LXC** | **Community:** `sudo /bin/update` (Pulse-owned helper only). **Pro:** follow the matching signed Linux archive instructions at [Pulse Pro downloads](https://pulserelay.pro/download.html). |
+| **Systemd / Proxmox LXC** | **Community:** `sudo /bin/update`, after [checking who owns it](#check-who-owns-the-update-command). **Pro:** follow the matching signed Linux archive instructions at [Pulse Pro downloads](https://pulserelay.pro/download.html). |
 
-For an exact Community target, use `/bin/update --version vX.Y.Z` only when the
-Pulse server installer installed that helper. On Proxmox community-scripts
-containers, `/bin/update` can belong to a different updater that ignores
-`--version`. If the helper is absent or its owner is unknown, do not run it.
-A Community server can use the [signed server-installer flow](#2-bare-metal--systemd)
-with `PULSE_VERSION` set to the exact target tag. Confirm the existing service
-and data/config paths first. Do not apply its default paths over a custom
-deployment or replace a private Pro runtime with a public build. Work inside the
-existing Pulse LXC, not on the Proxmox host. The same ownership check applies to rollback. After
-the service restarts, verify the installed version with `GET /api/version`.
+##### Check who owns the update command
 
-If a helper selects `helm-chart-*` instead of a Pulse server release, follow
-[Helm-chart selection checks](AUTO_UPDATE.md#a-helper-selects-a-helm-chart-release)
-before another attempt. A chart is not a server archive, and adding
-`--version` to an unknown or download-failing helper does not prove an exact
-update. Do not recreate the LXC, provide a GitHub token or bypass signatures
-to clear that failure.
+Pulse's installer and the Proxmox community scripts both use the name
+`/bin/update`. To see which one you have, run this inside the existing Pulse
+LXC, not on the Proxmox host. It only reads the file:
+
+```bash
+sed -n 2p /bin/update
+```
+
+- **It prints `# Pulse update command`:** this is Pulse's own helper. On a
+  Community server, run it as above, or use
+  `sudo /bin/update --version vX.Y.Z` for an exact version. The helper on a
+  Pulse v5 server ignores `--version`. On a Pro server, follow the Pro
+  instructions above instead.
+- **It prints anything else, or the file is missing:** do not treat it as
+  Pulse's helper. If the helper is absent or its owner is unknown, do not run it.
+  On a Community server, use the
+  [signed server-installer flow](#2-bare-metal--systemd) with `PULSE_VERSION`
+  set to the version you want. Confirm the existing service and data/config
+  paths first. Do not apply its default paths over a custom deployment or
+  replace a private Pro runtime with a public build.
+
+Make the same check before a rollback. After the service restarts, verify the
+installed version with `GET /api/version`.
+
+If an update stops because a helper picked a `helm-chart-*` release, follow
+[A helper selects a Helm-chart release](AUTO_UPDATE.md#a-helper-selects-a-helm-chart-release).
 
 For Docker without Compose, `docker restart` keeps the old image running.
 Select the target in the existing saved deployment and pull it successfully
@@ -656,8 +667,8 @@ installer's `--uninstall` deletes its configuration/data directory without a
 keep-data prompt. It asks for confirmation on a terminal and runs without asking
 when there is none. Use it only after
 checking the effective install/config paths and a tested private backup, when
-you intend that erasure. Do not delete `/bin/update` unless you have verified
-it belongs to Pulse; community-scripts containers can use a different helper.
+you intend that erasure. Do not delete `/bin/update` unless
+[it belongs to Pulse](#check-who-owns-the-update-command).
 
 Removing the server does not remove agents on monitored hosts. Use each
 agent's [uninstall procedure](UNIFIED_AGENT.md#uninstall), or

@@ -140,6 +140,8 @@ type Manager struct {
 	// Restored backup occurrences stay visible, but cannot notify until a
 	// successful backup evaluation confirms they are still overdue. Under mu.
 	restoredBackupNotifications map[string]time.Time
+	// One signal per occurrence waiting for a reading or a pause to end. Under mu.
+	firingWaits map[string]firingWait
 
 	// Cached timezone for quiet hours
 	quietHoursLoc *time.Location
@@ -160,19 +162,27 @@ type Manager struct {
 	activeSaveContext string
 }
 
+type unifiedIncidentPendingMeta struct {
+	resourceID     string
+	typeKey        string
+	isAvailability bool
+}
+
 // unifiedIncidentTracker holds batch-reconciliation confirmation and recovery
 // state for provider-native unified resource incidents. Access under m.mu.
 type unifiedIncidentTracker struct {
-	unifiedIncidentConfirmations map[string]int       // Track consecutive provider-incident observations before activation
-	unifiedIncidentFirstSeen     map[string]time.Time // Preserve the first confirmed observation as lifecycle start
-	unifiedIncidentRecoveries    map[string]int       // Track consecutive healthy observations before provider-incident recovery
-	unifiedIncidentTrackingSince time.Time            // Alerts last seen before this were restored and not read again yet
+	unifiedIncidentConfirmations map[string]int                        // Track consecutive provider-incident observations before activation
+	unifiedIncidentFirstSeen     map[string]time.Time                  // Preserve the first confirmed observation as lifecycle start
+	unifiedIncidentPendingMeta   map[string]unifiedIncidentPendingMeta // Policy identity for pending provider-incident confirmations
+	unifiedIncidentRecoveries    map[string]int                        // Track consecutive healthy observations before provider-incident recovery
+	unifiedIncidentTrackingSince time.Time                             // Alerts last seen before this were restored and not read again yet
 }
 
 func newUnifiedIncidentTracker() unifiedIncidentTracker {
 	return unifiedIncidentTracker{
 		unifiedIncidentConfirmations: make(map[string]int),
 		unifiedIncidentFirstSeen:     make(map[string]time.Time),
+		unifiedIncidentPendingMeta:   make(map[string]unifiedIncidentPendingMeta),
 		unifiedIncidentRecoveries:    make(map[string]int),
 		unifiedIncidentTrackingSince: time.Now(),
 	}

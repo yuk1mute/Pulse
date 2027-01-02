@@ -27,6 +27,7 @@ export function ThresholdSlider(props: ThresholdSliderProps) {
       <input
         type="range"
         aria-label={props.ariaLabel ?? `${props.type} threshold`}
+        aria-valuetext={state.sliderLabel()}
         min={props.min ?? 0}
         max={props.max ?? 100}
         value={props.value}
@@ -47,8 +48,8 @@ export function ThresholdSlider(props: ThresholdSliderProps) {
         }}
       >
         <div class="relative">
-          <div class="w-9 h-4 bg-surface rounded-full shadow-xs border-2 border-current flex items-center justify-center">
-            <span class="text-[10px] font-semibold leading-none text-base-content">
+          <div class="min-w-9 h-4 px-1 bg-surface rounded-full shadow-xs border-2 border-current flex items-center justify-center">
+            <span class="text-[10px] font-semibold leading-none whitespace-nowrap text-base-content">
               {state.sliderLabel()}
             </span>
           </div>

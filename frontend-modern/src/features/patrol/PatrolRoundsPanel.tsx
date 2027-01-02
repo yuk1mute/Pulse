@@ -18,6 +18,7 @@ import { aiIntelligenceStore, type UnifiedFinding } from '@/stores/aiIntelligenc
 import { summaryListsNeeds } from '@/stores/patrolAvailability';
 import { patrolRoundsStore } from '@/stores/patrolRounds';
 import {
+  getFindingSubjectPresentation,
   getFindingTitlePresentation,
   getPatrolFindingActionableState,
   isPatrolRuntimeFinding,
@@ -41,6 +42,7 @@ import {
   buildPatrolWorkspacePath,
   KEEP_UPDATED_QUERY,
   KEEP_UPDATED_SECURITY,
+  UPDATE_GAPS_ID,
 } from './patrolWorkspaceRouting';
 
 const LINK_CLASS = 'text-blue-600 underline-offset-2 hover:underline dark:text-blue-400';
@@ -99,6 +101,22 @@ export const PatrolRoundsPanel: Component<{
       .flatMap((note) => note.resource_ids)
       .filter((id) => !scheduled.has(id));
   });
+  // Some gaps and notes appear only in the checks table below.
+  const quietRound = () => {
+    const round = listedPatrolRound();
+    return (
+      round &&
+      !patrolRoundsStore.unavailable() &&
+      round.attention === 0 &&
+      round.checks.every((check) => !check.unknown && !check.notes && !check.attention) &&
+      !props.showsSetup &&
+      !aiIntelligenceStore.approvalsError &&
+      aiIntelligenceStore.patrolPendingApprovals.length === 0
+    );
+  };
+  const reading = () =>
+    aiIntelligenceStore.patrolFindingsLoading || aiIntelligenceStore.approvalsLoading;
+  const hasAccepted = () => checked() && accepted().length > 0;
   const Group = (props: { group: PatrolRoundIssueGroup }) => {
     const only = () => (props.group.issues.length === 1 ? props.group.issues[0] : undefined);
     return (
@@ -166,6 +184,28 @@ export const PatrolRoundsPanel: Component<{
       requestAnimationFrame(() => element?.scrollIntoView?.({ block: 'start' }));
     });
     const title = () => getFindingTitlePresentation(row.finding).label;
+    const subject = createMemo(() => {
+      const finding = row.finding;
+      const label = getFindingSubjectPresentation(finding).label;
+      if (isPatrolRuntimeFinding(finding)) return label;
+      const id = finding.resourceId?.trim();
+      const name = finding.resourceName?.trim() || id;
+      if (!name) return '';
+      // Two different resources can have the same display name.
+      if (
+        id &&
+        id !== name &&
+        needs().some(
+          (need) =>
+            need.kind === 'finding' &&
+            need.finding.resourceName?.trim() === name &&
+            need.finding.resourceId !== id,
+        )
+      ) {
+        return `${name} (${id})`;
+      }
+      return title() === name || title().endsWith(` on ${name}`) ? '' : label;
+    });
     const state = () =>
       getPatrolFindingActionableState(
         row.finding,
@@ -179,7 +219,14 @@ export const PatrolRoundsPanel: Component<{
           variant={row.finding.severity === 'critical' ? 'danger' : 'warning'}
           open={open()}
           onToggle={setOpen}
-          title={<span class="font-medium text-base-content">{title()}</span>}
+          title={
+            <span class="flex flex-wrap items-baseline gap-x-2">
+              <Show when={subject()}>
+                {(name) => <span class="min-w-0 text-xs text-muted">{name()}</span>}
+              </Show>
+              <span class="min-w-0 font-medium text-base-content">{title()}</span>
+            </span>
+          }
           aside={
             <>
               <Show when={row.finding.severity === 'critical'}>
@@ -204,7 +251,30 @@ export const PatrolRoundsPanel: Component<{
   };
 
   return (
-    <Show when={checked() || needs().length > 0 || unread()}>
+    <Show
+      when={
+        needs().length > 0 ||
+        unread() ||
+        error() ||
+        behind().length > 0 ||
+        unseen() ||
+        hasAccepted()
+      }
+      fallback={
+        <Show when={quietRound()}>
+          {/* Keep the checks in place while the next read is in flight. */}
+          <p class="flex min-h-5 items-center gap-2 px-3 text-sm text-base-content sm:px-4">
+            <Show when={!reading()}>
+              <CheckIcon
+                class="h-4 w-4 text-emerald-600 dark:text-emerald-400"
+                aria-hidden="true"
+              />
+              Everything Patrol checked is in order.
+            </Show>
+          </p>
+        </Show>
+      }
+    >
       <PatrolCard
         id="patrol-needs-you"
         title={summaryListsNeeds() ? 'What Patrol found' : 'Needs you'}
@@ -220,20 +290,7 @@ export const PatrolRoundsPanel: Component<{
             Pulse could not load everything Patrol found, so this list may be incomplete.
           </p>
         </Show>
-        <Show
-          when={needs().length > 0 || unread()}
-          fallback={
-            <p class="flex items-center gap-2 px-3 py-4 text-sm text-base-content sm:px-4">
-              <CheckIcon
-                class="h-4 w-4 text-emerald-600 dark:text-emerald-400"
-                aria-hidden="true"
-              />
-              {unseen() || behind().length > 0
-                ? 'Nothing needs you right now.'
-                : 'Everything Patrol checked is in order.'}
-            </p>
-          }
-        >
+        <Show when={needs().length > 0}>
           <ul class="divide-y divide-border">
             <For each={visible()}>
               {(key) => {
@@ -284,7 +341,7 @@ export const PatrolRoundsPanel: Component<{
               {gap().total === 1 ? 'system' : 'systems'}.{' '}
               <Show when={sessionCanManagePatrolObjectives()}>
                 <A
-                  href={buildPatrolWorkspacePath('protection')}
+                  href={`${buildPatrolWorkspacePath('protection')}#${UPDATE_GAPS_ID}`}
                   class={`flex w-fit items-center sm:inline-flex ${LINK_CLASS} ${TOUCH}`}
                 >
                   See what each one needs
@@ -293,7 +350,7 @@ export const PatrolRoundsPanel: Component<{
             </p>
           )}
         </Show>
-        <Show when={checked() && accepted().length > 0}>
+        <Show when={hasAccepted()}>
           <div class="border-t border-border">
             <PatrolDisclosure
               variant="muted"

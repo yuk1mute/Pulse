@@ -49,12 +49,31 @@ func (m *Manager) ReevaluateGuestAlert(guest any, guestID string) {
 
 	// Get the correct thresholds for this guest (includes custom rules evaluation)
 	thresholds := m.getGuestThresholds(guest, guestID)
+	now := m.policyNow()
+	if thresholds.Disabled || thresholds.DisableConnectivity {
+		if m.forgetSpecNoLock(guestID, canonicalPoweredStateSpecID(guestID), canonicalPoweredStateStateID(guestID), now) {
+			clearedAny = true
+		}
+	}
+	if thresholds.Disabled {
+		prefix := guestID + "-disk-"
+		if m.forgetUnseenDiskMetricPendingNoLock(nil, func(resourceID string) bool {
+			return strings.HasPrefix(resourceID, prefix) || guestDiskAlertBelongsToGuest(resourceID, guestID)
+		}) {
+			clearedAny = true
+		}
+	}
 
-	// Check all metric types for this guest
-	metricTypes := []string{"cpu", "memory", "disk", "diskRead", "diskWrite", "networkIn", "networkOut"}
-
-	for _, metricType := range metricTypes {
+	for _, metricType := range guestUsageMetrics {
 		alertID := canonicalMetricStateID(guestID, metricType)
+		threshold := getThresholdForMetric(thresholds, metricType)
+		metricDisabled := thresholds.Disabled || threshold == nil || threshold.Trigger <= 0
+		if metricDisabled {
+			if m.forgetSpecNoLock(guestID, canonicalMetricSpecID(guestID, metricType), alertID, now) {
+				clearedAny = true
+			}
+		}
+
 		alert, exists := m.getActiveAlertNoLock(alertID)
 		if !exists {
 			alert, exists = m.getActiveAlertNoLock(fmt.Sprintf("%s-%s", guestID, metricType))
@@ -67,10 +86,8 @@ func (m *Manager) ReevaluateGuestAlert(guest any, guestID string) {
 			trackingKey = alertID
 		}
 
-		threshold := getThresholdForMetric(thresholds, metricType)
-
 		// If guest alerts or this metric threshold are disabled, clear the alert.
-		if thresholds.Disabled || threshold == nil || threshold.Trigger <= 0 {
+		if metricDisabled {
 			publicID, cleared := m.resolveActiveAlertNoLock(trackingKey)
 			clearedAny = clearedAny || cleared
 			diagnostics = append(diagnostics, diagnostic{
@@ -171,16 +188,17 @@ func (m *Manager) CheckGuest(guest any, instanceName string) {
 	if status != "running" {
 		// Check for powered-off state and generate alert if configured
 		if status == "stopped" {
-			if disableAllGuestsOffline {
-				// Clear any pending powered-off tracking and alerts when globally disabled
+			if disableAllGuestsOffline || (snapshot.OnBoot != nil && !*snapshot.OnBoot) {
+				// Clear any pending powered-off tracking and alerts when globally
+				// disabled or when the guest is not configured to autostart (onboot=0).
+				reason := "guest offline intent disabled"
+				if !disableAllGuestsOffline {
+					reason = "guest onboot disabled"
+				}
 				migrationLog := m.rehomeStrandedGuestAlert(canonicalPoweredStateStateID(guestID), canonicalPoweredStateSpecID(guestID), string(alertspecs.AlertSpecKindPoweredState), guestID, name, node, instanceName, "guest")
-				m.clearDisabledSpecAlert(guestID, canonicalPoweredStateSpecID(guestID), canonicalPoweredStateStateID(guestID), "guest offline intent disabled")
+				m.clearDisabledSpecAlert(guestID, canonicalPoweredStateSpecID(guestID), canonicalPoweredStateStateID(guestID), reason)
+				m.clearMigratedGuestPoweredOffPending(guestID, reason)
 				migrationLog.emit()
-			} else if snapshot.OnBoot != nil && !*snapshot.OnBoot {
-				// Guest is explicitly not configured to autostart (onboot=0).
-				// Being stopped is the expected state — suppress the alert.
-				m.clearAlert(canonicalPoweredStateStateID(guestID))
-				m.clearGuestPoweredOffAlert(guestID, name)
 			} else {
 				m.mu.RLock()
 				thresholds := m.getGuestThresholds(guest, guestID)
@@ -632,34 +650,14 @@ func (m *Manager) checkGuestPoweredOffWithThresholdsAndIntentAndTags(guestID, na
 
 // clearGuestPoweredOffAlert removes powered-off alert when guest starts running.
 func (m *Manager) clearGuestPoweredOffAlert(guestID, name string) {
-	downtime, resolved := m.resolveGuestPoweredOffAlert(guestID, name)
-	if resolved {
-		// A slow log sink must not hold up unrelated alert evaluation or reads.
-		log.Info().
-			Str("guest", name).
-			Dur("downtime", downtime).
-			Msg("Guest is now running")
-	}
-}
-
-func (m *Manager) resolveGuestPoweredOffAlert(guestID, name string) (time.Duration, bool) {
 	alertID := canonicalPoweredStateStateID(guestID)
+	var downtime time.Duration
+	var resolved bool
+	var migrationLog guestAlertMigrationDiagnostic
 
 	m.mu.Lock()
-	migratedAlertIdentity := false
-	var migrationLog guestAlertMigrationDiagnostic
-	defer func() {
-		m.mu.Unlock()
-		if migratedAlertIdentity {
-			m.saveActiveAlertsAsync("guest powered-off node move resolve")
-		}
-		migrationLog.emit()
-	}()
-
-	// Reset confirmation count when guest comes back online
-	if decision := m.evaluateIntentNoLock(guestID, "", string(AlertIntentSignalOffline), alertID, m.policyNow().UTC(), false, BackupIntentContext{}); decision.StateChanged {
-		m.saveActiveAlertsAsync("guest offline intent cleared")
-	}
+	intentChanged := m.evaluateIntentNoLock(guestID, "", string(AlertIntentSignalOffline), alertID, m.policyNow().UTC(), false, BackupIntentContext{}).StateChanged
+	intentChanged = m.clearMigratedGuestPoweredOffPendingNoLock(guestID) || intentChanged
 	// A running guest is a healthy observation for the core's powered-state
 	// run: pending clears, and a firing incident resolves immediately (the
 	// powered-off family has no recovery gate).
@@ -670,30 +668,54 @@ func (m *Manager) resolveGuestPoweredOffAlert(guestID, name string) (time.Durati
 		ObservedAt: m.policyNow(),
 	}, reducer.DiscreteRule{})
 
-	// Check if powered-off alert exists. A guest that moved nodes may still
-	// hold the alert under its old node-scoped identity; re-home it so it
-	// resolves instead of stranding.
+	// A guest that moved nodes may still hold the alert under its old
+	// node-scoped identity; re-home it so it resolves instead of stranding.
 	alert, exists := m.getActiveAlertNoLock(alertID)
 	if !exists {
 		alert = m.migrateGuestAlertNoLock(alertID, canonicalPoweredStateSpecID(guestID), string(alertspecs.AlertSpecKindPoweredState), guestID, name, "", "", "guest", &migrationLog)
-		if alert == nil {
-			return 0, false
-		}
-		migratedAlertIdentity = true
 	}
+	if alert != nil {
+		downtime = m.policyNow().Sub(alert.StartTime)
+		m.resolveActiveAlertNoLock(alertID)
+		resolved = true
+	}
+	m.mu.Unlock()
+	if intentChanged && !resolved {
+		m.saveActiveAlertsAsync("guest offline intent cleared")
+	}
+	migrationLog.emit()
+	if resolved {
+		// A slow log sink must not hold up unrelated alert evaluation or reads.
+		log.Info().
+			Str("guest", name).
+			Dur("downtime", downtime).
+			Msg("Guest is now running")
+	}
+}
 
-	// Remove from active alerts
-	m.removeActiveAlertNoLock(alertID)
+func (m *Manager) clearMigratedGuestPoweredOffPending(guestID, saveReason string) {
+	m.mu.Lock()
+	intentChanged := m.clearMigratedGuestPoweredOffPendingNoLock(guestID)
+	m.mu.Unlock()
+	if intentChanged {
+		m.saveActiveAlertsAsync(saveReason)
+	}
+}
 
-	downtime := time.Since(alert.StartTime)
-	resolvedAlert := m.newResolvedAlert(alert, time.Now(), nil)
-	m.addRecentlyResolvedWithPrimaryLock(resolvedAlert)
-
-	// Send recovery notification (async to avoid deadlock because callback acquires m.mu.RLock
-	// via ShouldSuppressResolvedNotification, and we currently hold m.mu.Lock)
-	m.safeCallResolvedAlertCallback(resolvedAlert, effectiveAlertID(alert, alertID), true)
-
-	return downtime, true
+func (m *Manager) clearMigratedGuestPoweredOffPendingNoLock(guestID string) bool {
+	_, changed := m.dropPendingRunsNoLock(
+		func(incident reducer.Incident) bool {
+			return incident.ResourceID != guestID &&
+				incident.Key == canonicalPoweredStateSpecID(incident.ResourceID) &&
+				guestAlertBelongsToGuest(incident.ResourceID, guestID)
+		},
+		func(_ string, pending IntentPendingState) bool {
+			return pending.ResourceID != guestID &&
+				pending.Signal == string(AlertIntentSignalOffline) &&
+				guestAlertBelongsToGuest(pending.ResourceID, guestID)
+		},
+	)
+	return changed
 }
 
 type pulseTagSettings struct {
@@ -886,40 +908,30 @@ func (m *Manager) suppressGuestAlertsWithOptions(guestID string, includeRecovery
 		}
 	}
 
-	if m.core != nil {
-		dropGuestPending := func(resourceID string) {
-			m.core.DropPendingForResourceMatching(resourceID, func(subKey string) bool {
-				if isIndependentResourcePendingSpec(resourceID, subKey) {
-					return false
-				}
-				return includeRecovery || (subKey != resourceID+"-backup-age" && !strings.Contains(subKey, "/snapshot:"))
-			})
-		}
-		dropGuestPending(guestID)
-		for _, rid := range m.core.PendingResourceIDs() {
-			if strings.HasPrefix(rid, guestID+"-disk-") || guestDiskAlertBelongsToGuest(rid, guestID) ||
-				(includeRecovery && strings.HasPrefix(rid, guestID+"/snapshot:")) {
-				dropGuestPending(rid)
+	_, intentCleared := m.dropPendingRunsNoLock(
+		func(incident reducer.Incident) bool {
+			rid := incident.ResourceID
+			if rid != guestID && !strings.HasPrefix(rid, guestID+"-disk-") && !guestAlertBelongsToGuest(rid, guestID) &&
+				(!includeRecovery || !strings.HasPrefix(rid, guestID+"/snapshot:")) {
+				return false
 			}
-		}
-	}
+			if isIndependentResourcePendingSpec(rid, incident.Key) {
+				return false
+			}
+			return includeRecovery || (incident.Key != rid+"-backup-age" && !strings.Contains(incident.Key, "/snapshot:"))
+		},
+		func(_ string, pending IntentPendingState) bool {
+			return pending.Signal != string(AlertIntentSignalAvailability) &&
+				(pending.ResourceID == guestID ||
+					strings.HasPrefix(pending.ResourceID, guestID+"/") ||
+					strings.HasPrefix(pending.ResourceID, guestID+"-disk-") ||
+					guestAlertBelongsToGuest(pending.ResourceID, guestID))
+		},
+	)
+	cleared = cleared || intentCleared
 	deleteGuestTrackingKeys(m.recentAlerts, guestID, includeRecovery)
 	deleteGuestTrackingKeys(m.suppressedUntil, guestID, includeRecovery)
 	deleteGuestTrackingKeys(m.alertRateLimit, guestID, includeRecovery)
-
-	for key, pending := range m.intentPending {
-		if pending.Signal == string(AlertIntentSignalAvailability) {
-			continue
-		}
-		if pending.ResourceID == guestID ||
-			strings.HasPrefix(pending.ResourceID, guestID+"/") ||
-			strings.HasPrefix(pending.ResourceID, guestID+"-disk-") ||
-			guestDiskAlertBelongsToGuest(pending.ResourceID, guestID) {
-			if m.clearIntentPendingNoLock(key) {
-				cleared = true
-			}
-		}
-	}
 
 	return cleared
 }

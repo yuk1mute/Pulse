@@ -260,6 +260,7 @@ func (m *Manager) migrateGuestAlertNoLock(storageKey, specID, kind, resourceID, 
 
 	oldTrackingKey := canonicalTrackingKeyOrFallback(matchedAlert, matchedStorageKey)
 	previous := matchedAlert.Clone()
+	m.mirrorForgetAlertNoLock(previous)
 	delete(m.activeAlerts, matchedStorageKey)
 	m.unregisterActiveAlertAliasNoLock(matchedStorageKey, matchedAlert)
 	m.removeActiveRecoveryAlert(matchedAlert, matchedStorageKey)
@@ -324,6 +325,11 @@ func (m *Manager) moveAlertTrackingStateNoLock(oldTrackingKey, newTrackingKey st
 	// Pending sustained-for runs are core-owned and keyed by resource ID;
 	// a node move restarts an in-flight pending run (firing continuity is
 	// preserved through alert adoption). Deliberate simplification.
+
+	if waiting, ok := m.firingWaits[oldTrackingKey]; ok {
+		delete(m.firingWaits, oldTrackingKey)
+		m.firingWaits[newTrackingKey] = waiting
+	}
 
 	if recent, exists := m.recentAlerts[oldTrackingKey]; exists {
 		delete(m.recentAlerts, oldTrackingKey)

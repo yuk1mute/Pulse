@@ -8,7 +8,6 @@ import (
 	"github.com/rcourtman/pulse-go-rewrite/internal/alerts/eventlog"
 	"github.com/rcourtman/pulse-go-rewrite/internal/alerts/reducer"
 	alertspecs "github.com/rcourtman/pulse-go-rewrite/internal/alerts/specs"
-	"github.com/rcourtman/pulse-go-rewrite/internal/operationaltrust"
 	"github.com/rs/zerolog/log"
 )
 
@@ -102,6 +101,30 @@ func metricAlertMessage(resourceType, metricType string, value float64, opts *me
 	}
 }
 
+// DefaultMetricReading returns the reading when the whole message is the
+// standard metric sentence. A custom message, an average or a previous
+// breach can carry more information. Never infer its contents from a prefix.
+func (a *Alert) DefaultMetricReading(resolved bool) string {
+	if a == nil || a.Type == "" || a.Resolution.Outcome() != "" {
+		return ""
+	}
+	resourceType, _ := a.Metadata["resourceType"].(string)
+	if resourceType == "" {
+		return ""
+	}
+	reading, _ := metricAlertMessage(resourceType, a.Type, a.Value, nil)
+	expected := reading
+	if resolved {
+		expected = resolvedMetricPrefix + reading
+	}
+	if a.Message != expected {
+		return ""
+	}
+	return reading
+}
+
+const resolvedMetricPrefix = "Resolved: "
+
 func hasOwnDisk(resourceType string) bool {
 	switch strings.ToLower(strings.TrimSpace(resourceType)) {
 	case "node", "agent", "pbs", "pmg":
@@ -131,7 +154,7 @@ func (m *Manager) releaseCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec,
 			Key:        spec.ID,
 			Metric:     spec.MetricThreshold.Metric,
 			Value:      value,
-			ObservedAt: time.Now(),
+			ObservedAt: m.policyNow(),
 		}, reducer.MetricRule{})
 	}
 	intentChanged := m.clearIntentPendingNoLock(storageKey)
@@ -219,7 +242,7 @@ func (m *Manager) evaluateCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec
 	// seeing breaches and recoveries so the held-notification worker cannot
 	// announce a problem that cleared during the pause. Other suppression
 	// windows still gate evaluation.
-	if suppressUntil, suppressed := m.suppressedUntil[trackingKey]; suppressed && !m.flappingActive[trackingKey] && time.Now().Before(suppressUntil) {
+	if suppressUntil, suppressed := m.suppressedUntil[trackingKey]; suppressed && !m.flappingActive[trackingKey] && observedAt.Before(suppressUntil) {
 		cooldownDeadline = suppressUntil
 		return true
 	}
@@ -228,14 +251,8 @@ func (m *Manager) evaluateCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec
 
 	// An existing alert the core does not know about (guest migration,
 	// direct injection) means it was firing: adopt it.
-	if exists && existingAlert != nil {
-		if _, known := m.core.Incident(spec.ResourceID, spec.ID); !known {
-			ackAt := time.Time{}
-			if existingAlert.AckTime != nil {
-				ackAt = *existingAlert.AckTime
-			}
-			m.core.SeedFiringIncident(spec.ResourceID, spec.ID, reducerSeverityForLevel(existingAlert.Level), existingAlert.StartTime, existingAlert.Acknowledged, existingAlert.AckUser, ackAt)
-		}
+	if exists {
+		m.ensureReducerIncidentSeededNoLock(spec.ResourceID, spec.ID, existingAlert)
 	}
 
 	// Hold back a would-be new occurrence that says what the recent one
@@ -244,10 +261,11 @@ func (m *Manager) evaluateCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec
 	coreIncidentBefore, hadCoreIncident := m.core.Incident(spec.ResourceID, spec.ID)
 	wouldBeNew := !hadCoreIncident || coreIncidentBefore.State != reducer.StateFiring
 	if wouldBeNew && triggered {
-		turnedCritical := spec.MetricThreshold.Critical != nil && value >= *spec.MetricThreshold.Critical
+		turnedCritical := spec.MetricThreshold.Critical != nil &&
+			alertspecsMetricTriggered(&alertspecs.MetricThresholdSpec{Direction: spec.MetricThreshold.Direction, Trigger: *spec.MetricThreshold.Critical}, value)
 		if recent, hasRecent := m.recentAlerts[trackingKey]; hasRecent &&
 			m.config.MinimumDelta > 0 &&
-			time.Since(recent.StartTime) < time.Duration(m.config.SuppressionWindow)*time.Minute &&
+			observedAt.Sub(recent.StartTime) < time.Duration(m.config.SuppressionWindow)*time.Minute &&
 			abs(recent.Value-value) < m.config.MinimumDelta &&
 			(!turnedCritical || recent.Level == AlertLevelCritical) {
 			return true
@@ -293,8 +311,13 @@ func (m *Manager) evaluateCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec
 	if spec.MetricThreshold.Recovery != nil {
 		clearThreshold = *spec.MetricThreshold.Recovery
 	}
+	signalResourceType := alertPolicyFamilySwitchKey(resourceType)
+	if signalResourceType == "" {
+		signalResourceType = alertPolicyFamilySwitchKey(string(spec.ResourceType))
+	}
 	events := m.core.ApplyMetric(reducer.MetricSignal{
 		ResourceID:       spec.ResourceID,
+		ResourceType:     signalResourceType,
 		Key:              spec.ID,
 		Metric:           metricType,
 		Value:            value,
@@ -395,16 +418,7 @@ func (m *Manager) evaluateCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec
 			preservationLog = m.preserveAlertState(storageKey, alert)
 			// The reducer core is authoritative for occurrence start and
 			// acknowledgement restoration.
-			alert.StartTime = incident.StartedAt
-			alert.Acknowledged = incident.Acknowledged
-			alert.AckUser = incident.AckUser
-			if incident.Acknowledged && !incident.AckAt.IsZero() {
-				ackAt := incident.AckAt
-				alert.AckTime = &ackAt
-			} else if !incident.Acknowledged {
-				alert.AckTime = nil
-				alert.AckUser = ""
-			}
+			applyReducerIncidentAuthority(alert, incident)
 			if !m.setActiveAlertNoLock(storageKey, alert) {
 				return true
 			}
@@ -526,23 +540,8 @@ func (m *Manager) evaluateCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec
 		// A resolved record is history; the live status describes open alerts only.
 		existingAlert.MetricStatus = nil
 		message, _ := metricAlertMessage(resourceType, metricType, value, opts)
-		existingAlert.Message = "Resolved: " + message
-
-		recoveryEvidence, hasRecoveryEvidence := canonicalAlertEvidenceEnvelope(
-			spec,
-			evidence,
-			existingAlert.Instance,
-			time.Now(),
-		)
-		var recoveryEvidenceRef *operationaltrust.EvidenceEnvelope
-		if hasRecoveryEvidence {
-			recoveryEvidenceRef = &recoveryEvidence
-		}
-		resolvedAlert := m.newResolvedAlert(existingAlert, observedAt, recoveryEvidenceRef)
-		m.removeActiveAlertNoLock(storageKey)
-		m.saveActiveAlertsAsync("canonical metric resolution")
-		m.addRecentlyResolvedWithPrimaryLock(resolvedAlert)
-		m.safeCallResolvedAlertCallback(resolvedAlert, storageKey, true)
+		existingAlert.Message = resolvedMetricPrefix + message
+		m.completeCanonicalRecoveryNoLock(spec, evidence, existingAlert, storageKey, observedAt, "canonical metric resolution")
 	}
 	return true
 }

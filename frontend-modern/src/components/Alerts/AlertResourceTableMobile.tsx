@@ -12,12 +12,12 @@ import { Card } from '@/components/shared/Card';
 import { FormTextarea } from '@/components/shared/FormTextarea';
 import { HelpIcon } from '@/components/shared/HelpIcon';
 import { TogglePrimitive } from '@/components/shared/Toggle';
-import { StatusBadge } from '@/components/shared/StatusBadge';
 import { AlertResourceMetricEditor } from './AlertResourceMetricEditor';
 import {
   AlertResourceDelayInput,
   AlertResourceGlobalOfflineControl,
   AlertResourceMetricValue,
+  AlertResourcePostureControl,
   AlertResourceRowOfflineControl,
 } from './AlertResourceTableControls';
 import { AlertResourceGroupHeader } from './AlertResourceGroupHeader';
@@ -33,6 +33,7 @@ import {
 import {
   alertResourceSupportsMetric,
   buildAlertResourceEditPayload,
+  formatAlertResourceColumnLabel,
   formatAlertResourceMetricValueText,
   getAlertResourceLabel,
   getAlertResourceMetricDefaultDelay,
@@ -256,7 +257,9 @@ export function AlertResourceTableMobile(props: AlertResourceTableMobileProps) {
                 const metric = normalizeAlertResourceMetricKey(column);
                 return (
                   <div class="p-2 bg-surface rounded-sm border border-border-subtle flex flex-col gap-1">
-                    <span class="text-[10px] uppercase text-muted font-medium">{column}</span>
+                    <span class="text-[10px] uppercase text-muted font-medium">
+                      {formatAlertResourceColumnLabel(column)}
+                    </span>
                     <AlertResourceMetricEditor
                       metric={metric}
                       column={column}
@@ -312,7 +315,9 @@ export function AlertResourceTableMobile(props: AlertResourceTableMobileProps) {
                       getAlertResourceMetricDelayOverride(props.table.metricDelaySeconds, metric);
                     return (
                       <div class="p-2 bg-surface rounded-sm border border-border-subtle flex flex-col gap-1">
-                        <span class="text-[10px] uppercase text-muted font-medium">{column}</span>
+                        <span class="text-[10px] uppercase text-muted font-medium">
+                          {formatAlertResourceColumnLabel(column)}
+                        </span>
                         <AlertResourceDelayInput
                           column={column}
                           metric={metric}
@@ -607,23 +612,19 @@ export function AlertResourceTableMobile(props: AlertResourceTableMobileProps) {
                             ? props.table.onToggleBackup
                             : props.table.onToggleSnapshot;
                         if (!onToggle) return null;
-                        const titlePrefix = metric === 'backup' ? 'Backup' : 'Snapshot';
 
                         return (
                           <div class="flex justify-between items-center p-1.5 bg-surface-alt rounded-sm">
                             <span class="text-[10px] uppercase font-bold tracking-wider">
                               {column}
                             </span>
-                            <StatusBadge
-                              isEnabled={resource[metric]?.enabled ?? true}
-                              disabled={isReadOnly()}
-                              onToggle={() => {
-                                if (isReadOnly()) return;
-                                onToggle(resource.id);
-                              }}
-                              titleEnabled={`${titlePrefix} alerts enabled. Click to disable for this resource.`}
-                              titleDisabled={`${titlePrefix} alerts disabled. Click to enable for this resource.`}
-                              ariaLabel={`${titlePrefix} alerts for ${getAlertResourceLabel(resource)}`}
+                            <AlertResourcePostureControl
+                              metric={metric}
+                              enabled={resource[metric]?.enabled ?? true}
+                              resourceDisabled={Boolean(resource.disabled)}
+                              readOnly={isReadOnly()}
+                              resourceLabel={getAlertResourceLabel(resource)}
+                              onToggle={() => onToggle(resource.id)}
                             />
                           </div>
                         );
@@ -632,7 +633,9 @@ export function AlertResourceTableMobile(props: AlertResourceTableMobileProps) {
                       return (
                         <div class="flex justify-between items-center p-1.5 bg-surface-alt rounded-sm">
                           <span class="text-[10px] uppercase font-bold tracking-wider">
-                            {column.replace(/mb\/s|%|°c/gi, '').trim()}
+                            {isEditing()
+                              ? formatAlertResourceColumnLabel(column)
+                              : column.replace(/mb\/s|%|°c/gi, '').trim()}
                           </span>
 
                           <Show
@@ -655,7 +658,7 @@ export function AlertResourceTableMobile(props: AlertResourceTableMobileProps) {
                                   type="button"
                                   onClick={(e) => startEditing(resource, metric, e)}
                                   class="min-h-11 min-w-11 font-mono text-xs font-medium cursor-pointer rounded-sm px-1 -mx-1 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-400"
-                                  aria-label={`Edit ${column} threshold for ${getAlertResourceLabel(resource)}: ${metricValueText(metric, displayValue(metric))}`}
+                                  aria-label={`Edit ${formatAlertResourceColumnLabel(column)} threshold for ${getAlertResourceLabel(resource)}: ${metricValueText(metric, displayValue(metric))}`}
                                 >
                                   <AlertResourceMetricValue
                                     value={displayValue(metric)}
@@ -705,6 +708,9 @@ export function AlertResourceTableMobile(props: AlertResourceTableMobileProps) {
                         readOnly={isReadOnly()}
                         globalDisableFlag={props.table.globalDisableFlag?.() ?? false}
                         globalDisableOfflineFlag={props.table.globalDisableOfflineFlag?.() ?? false}
+                        hardGlobalDisableOffline={
+                          props.table.hardGlobalDisableOfflineFlag?.() ?? false
+                        }
                         globalOfflineSeverity={props.table.globalOfflineSeverity}
                         onSetOfflineState={props.table.onSetOfflineState}
                         onToggleNodeConnectivity={props.table.onToggleNodeConnectivity}

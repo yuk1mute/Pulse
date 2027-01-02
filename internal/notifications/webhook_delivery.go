@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"text/template"
@@ -413,8 +414,10 @@ func withNtfyAlertHeaders(webhook WebhookConfig, alertList []*alerts.Alert) Webh
 // Queue ownership and isolation belong to an attempt, never to saved settings.
 type webhookDelivery struct {
 	*NotificationManager
-	queued    bool
-	isolating bool
+	queued         bool
+	isolating      bool
+	retryAttempts  int
+	ntfySequenceID string
 }
 
 func groupedWebhookAlertLine(alert *alerts.Alert, withReason bool) string {
@@ -577,7 +580,8 @@ func (n webhookDelivery) sendResolvedWebhook(webhook WebhookConfig, alertList []
 	data.ResolvedAt = resolvedAt.Format(time.RFC3339)
 	data.ResolvedAtISO = resolvedAt.Format(time.RFC3339)
 	data.Duration = formatWebhookDuration(resolvedAt.Sub(alert.StartTime))
-	data.Message = resolvedAlertMessage(alert)
+	data.Message, data.MessageNamesResource = resolvedAlertMessage(alert)
+	data.MessageShowsReading = false
 	data.NotRecovered = resolvedAlertsIncludeNotRecovered(alertList)
 	data.AlertCount = len(alertList)
 	data.Alerts = alertList
@@ -596,6 +600,7 @@ func (n webhookDelivery) sendResolvedWebhook(webhook WebhookConfig, alertList []
 	}
 
 	if len(alertList) > 1 {
+		data.MessageNamesResource = false
 		names := make([]string, 0, len(alertList))
 		for _, a := range alertList {
 			if a != nil {
@@ -668,15 +673,6 @@ func (n webhookDelivery) sendResolvedWebhook(webhook WebhookConfig, alertList []
 
 // sendResolvedWebhookNtfy sends a resolved webhook formatted for ntfy (plain text + headers)
 func (n webhookDelivery) sendResolvedWebhookNtfy(webhook WebhookConfig, alertList []*alerts.Alert, resolvedAt time.Time) error {
-	// Re-validate webhook URL
-	if err := n.ValidateWebhookURL(webhook.URL); err != nil {
-		return fmt.Errorf("webhook URL validation failed: %w", err)
-	}
-
-	if err := n.reserveSend(webhook); err != nil {
-		return err
-	}
-
 	// Build plain-text body and title. A single alert that moved rather than
 	// recovered says so in both, and no batch holding such a close carries
 	// the green check.
@@ -693,7 +689,8 @@ func (n webhookDelivery) sendResolvedWebhookNtfy(webhook WebhookConfig, alertLis
 			title = fmt.Sprintf("%s: %s", strings.ToUpper(resolvedAlertVerb(a)), a.ResourceName)
 			body.WriteString(summary)
 		} else {
-			fmt.Fprintf(&body, "Resolved: %s", resolvedAlertMessage(a))
+			message, _ := resolvedAlertMessage(a)
+			body.WriteString("Resolved: " + message)
 		}
 	} else {
 		verb := resolvedGroupVerb(alertList)
@@ -734,29 +731,7 @@ func (n webhookDelivery) sendResolvedWebhookNtfy(webhook WebhookConfig, alertLis
 		}
 	}
 
-	result, err := n.executeWebhookRequest(reqWebhook, payload, webhookRequestOptions{
-		alertType: "resolved",
-		eventID:   eventID,
-		timeout:   WebhookTimeout,
-		userAgent: "Pulse-Monitoring/2.0",
-	})
-	if err != nil {
-		if result == nil {
-			log.Error().Err(err).Str("webhook", webhook.Name).Msg("failed to send resolved ntfy webhook")
-		} else {
-			log.Warn().Err(err).Str("webhook", webhook.Name).Str("service", "ntfy").Int("status", result.statusCode).Msg("resolved ntfy webhook response did not complete successfully")
-		}
-		return fmt.Errorf("ntfy %w", err)
-	}
-
-	log.Info().
-		Str("webhook", webhook.Name).
-		Str("service", "ntfy").
-		Str("type", "resolved").
-		Int("status", result.statusCode).
-		Int("alertCount", len(alertList)).
-		Msg("resolved ntfy webhook sent successfully")
-	return nil
+	return n.sendWebhookRequest(reqWebhook, payload, "resolved", eventID)
 }
 
 // localWebhookRateLimitError builds a NotificationFailureRateLimited error
@@ -869,7 +844,25 @@ func (n *NotificationManager) cleanupWebhookRateLimitsLocked(now time.Time) (int
 	return cleaned, len(n.webhookRateLimits)
 }
 
-// sendWebhookRequest sends the actual webhook request
+var discordExecutePath = regexp.MustCompile(`^/api/(v[0-9]+/)?webhooks/[0-9]+/[^/]+/?$`)
+
+// Discord can return 204 for a message it never saved. Ask for the posted
+// message on native webhook calls, keeping any explicit wait setting and
+// preserving the original query bytes for thread selection.
+func requestDiscordConfirmation(target *url.URL) {
+	host := strings.ToLower(target.Hostname())
+	if host != "discord.com" && host != "discordapp.com" {
+		return
+	}
+	if !discordExecutePath.MatchString(target.Path) || target.Query().Has("wait") {
+		return
+	}
+	if target.RawQuery != "" {
+		target.RawQuery += "&"
+	}
+	target.RawQuery += "wait=true"
+}
+
 func normalizeWebhookRequestURL(webhook WebhookConfig) string {
 	// For Telegram webhooks, strip chat_id from URL if present.
 	// The chat_id belongs in the payload, not in the request URL.
@@ -882,6 +875,26 @@ func normalizeWebhookRequestURL(webhook WebhookConfig) string {
 		}
 	}
 	return webhook.URL
+}
+
+// An explicit sequence belongs to the user. ntfy also accepts the sequence
+// in the URL path, which takes precedence over headers and query parameters.
+func setNtfySequenceID(req *http.Request, id string) {
+	if id == "" {
+		return
+	}
+	for _, key := range []string{"X-Sequence-ID", "Sequence-ID", "SID"} {
+		if req.Header.Get(key) != "" {
+			return
+		}
+	}
+	for key := range req.URL.Query() {
+		switch strings.ToLower(key) {
+		case "x-sequence-id", "sequence-id", "sid":
+			return
+		}
+	}
+	req.Header.Set("X-Sequence-ID", id)
 }
 
 func (n *NotificationManager) executeWebhookRequest(webhook WebhookConfig, payload []byte, opts webhookRequestOptions) (*webhookHTTPResult, error) {
@@ -899,6 +912,9 @@ func (n *NotificationManager) executeWebhookRequest(webhook WebhookConfig, paylo
 	targetURL, err := securityutil.NormalizeAbsoluteHTTPURL(normalizeWebhookRequestURL(webhook))
 	if err != nil {
 		return nil, FailfWithClass(NotificationFailureConfiguration, "failed to normalize webhook request URL: %w", err)
+	}
+	if webhook.Service == "discord" && method == http.MethodPost {
+		requestDiscordConfirmation(targetURL)
 	}
 
 	req, err := securityutil.NewValidatedRequestWithContext(context.Background(), method, targetURL, bytes.NewBuffer(payload))
@@ -919,6 +935,9 @@ func (n *NotificationManager) executeWebhookRequest(webhook WebhookConfig, paylo
 		req.Header.Set(key, value)
 	}
 
+	if webhook.Service == "ntfy" {
+		setNtfySequenceID(req, opts.ntfySequenceID)
+	}
 	setWebhookIntegrityHeaders(req, webhook.SigningSecret, opts.eventID, payload)
 
 	client := n.webhookClient
@@ -963,7 +982,9 @@ func (n webhookDelivery) sendWebhookRequest(webhook WebhookConfig, jsonData []by
 			Str("webhook", webhook.Name).
 			Str("url", RedactWebhookURLForLogs(webhook.URL)).
 			Msg("webhook URL validation failed at send time - possible DNS rebinding")
-		return fmt.Errorf("webhook URL validation failed: %w", err)
+		err = fmt.Errorf("webhook URL validation failed: %w", err)
+		n.recordAttempt(webhook, eventID, len(jsonData), nil, err)
+		return err
 	}
 
 	if err := n.reserveSend(webhook); err != nil {
@@ -971,13 +992,14 @@ func (n webhookDelivery) sendWebhookRequest(webhook WebhookConfig, jsonData []by
 	}
 
 	result, err := n.executeWebhookRequest(webhook, jsonData, webhookRequestOptions{
-		alertType:       alertType,
+		ntfySequenceID:  n.ntfySequenceID,
 		eventID:         eventID,
 		timeout:         WebhookTimeout,
 		userAgent:       "Pulse-Monitoring/2.0",
 		responseLogging: false,
 		validateURL:     false,
 	})
+	n.recordAttempt(webhook, eventID, len(jsonData), result, err)
 	if err != nil {
 		log.Error().
 			Err(err).
@@ -1133,6 +1155,7 @@ func (n *NotificationManager) prepareWebhookDataAtPublicURL(alert *alerts.Alert,
 	roundedThreshold := math.Round(alert.Threshold*10) / 10
 
 	valueFormatted, thresholdFormatted := alertReading(alert)
+	hasReading := showsReading(alert)
 
 	tenantID, tenantName := n.TenantIdentity()
 
@@ -1152,7 +1175,7 @@ func (n *NotificationManager) prepareWebhookDataAtPublicURL(alert *alerts.Alert,
 		Threshold:          roundedThreshold,
 		ValueFormatted:     valueFormatted,
 		ThresholdFormatted: thresholdFormatted,
-		HasReading:         showsReading(alert),
+		HasReading:         hasReading,
 		StartTime:          alert.StartTime.Format(time.RFC3339),
 		Duration:           formatWebhookDuration(duration),
 		Timestamp:          time.Now().Format(time.RFC3339),
@@ -1167,6 +1190,8 @@ func (n *NotificationManager) prepareWebhookDataAtPublicURL(alert *alerts.Alert,
 		Metadata:           metadataCopy,
 		CustomFields:       customFields,
 		AlertCount:         1,
+
+		MessageShowsReading: hasReading && alert.DefaultMetricReading(false) != "",
 	}
 }
 
@@ -1357,6 +1382,28 @@ func isNumeric(s string) bool {
 	return len(s) > 0
 }
 
+// recordAttempt puts one live send in the webhook history. Waiting for a
+// rate-limit slot is not an attempt, and neither is the Test button.
+func (n webhookDelivery) recordAttempt(webhook WebhookConfig, eventID string, payloadSize int, result *webhookHTTPResult, err error) {
+	delivery := WebhookDelivery{
+		WebhookName:     webhook.Name,
+		WebhookURL:      webhook.URL,
+		Service:         webhook.Service,
+		AlertIdentifier: eventID[:max(strings.LastIndexByte(eventID, ':'), 0)],
+		Timestamp:       time.Now(),
+		Success:         err == nil,
+		RetryAttempts:   n.retryAttempts,
+		PayloadSize:     payloadSize,
+	}
+	if result != nil {
+		delivery.StatusCode = result.statusCode
+	}
+	if err != nil {
+		delivery.ErrorMessage = err.Error()
+	}
+	n.addWebhookDelivery(delivery)
+}
+
 // addWebhookDelivery adds a webhook delivery record to the history
 func (n *NotificationManager) addWebhookDelivery(delivery WebhookDelivery) {
 	n.mu.Lock()
@@ -1365,8 +1412,7 @@ func (n *NotificationManager) addWebhookDelivery(delivery WebhookDelivery) {
 	// Add to history
 	n.webhookHistory = append(n.webhookHistory, delivery)
 
-	// Keep only last 100 entries
-	if len(n.webhookHistory) > 100 {
+	if len(n.webhookHistory) > WebhookHistoryMaxSize {
 		// Remove oldest entry
 		n.webhookHistory = n.webhookHistory[1:]
 	}

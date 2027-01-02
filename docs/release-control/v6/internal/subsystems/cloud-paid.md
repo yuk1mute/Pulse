@@ -4721,6 +4721,18 @@ errors so alert destination test banners read the server's authoritative
 notification failure class. Commercial entitlement checks, upgrade links, and
 billing flows are unchanged. Verified by `apiClient.error.test.ts`.
 
+The client accepts `connectionIssue` only for `failureClass` equal to `connectivity` and only for `dns`, `refused`, `timeout` or `interrupted`. An unknown value is discarded independently of `code`, `feature`, `requiredScope` and `upgrade_url`. No connection diagnosis can authorize access or select an upgrade.
+
+Mail tests preserve `emailRefusal` only when the shared notification reader
+recognizes the step and failure class together. A rejected sender, recipient
+or message can guide the next test. The client never infers the step from
+error text or uses it for access or billing. See `apiClient.error.test.ts`.
+
+When a relay disconnects after refusing an address, only `recipient` can
+accompany a connectivity failure. This lets the delivery log and saved
+rehearsal explain the interrupted attempt without changing subscription or
+access checks. See `notifications.test.ts` and `apiClient.error.test.ts`.
+
 ### Catch-all trusted proxy ranges are ignored (24 December 2026)
 
 The control plane drops a trusted proxy range that covers every address, such as
@@ -4784,6 +4796,34 @@ still keep the place. Leaving a page stops a smooth scroll or an unfinished hist
 restore. A shorter page can still be waiting for content when the user opens
 another tab. Its saved position must never move the new tab.
 Proof: `useAppShellScrollMemory.test.tsx`, `83-product-trust-layout-scroll.spec.ts`.
+
+### Operator commands for organization suspensions (1 January 2027)
+
+Hosted workspaces have no platform admin sign-in, so the workspace's own suspend and
+unsuspend routes have no caller there. `pulse-control-plane suspension list|set|lift`
+(`cmd/pulse-control-plane/suspension.go`, `internal/cloudcp/org_suspension.go`) is the
+operator's way in. It needs access to the control plane host and is deliberately not a
+route or a portal action. It uses `internal/cloudcp/workspaceorg` like the member changes do,
+and changes only the status and deletion fields. Workspaces take the same directory lock to
+save (`lockOrganizationFileForWrite`). One from before that lock can save at any moment, so the
+command reads each change back and repeats it if it was lost, and reports an error when it
+gives up. Changes are printed as `cp_org_suspension` and not stored. Registry state, billing
+state and the portal's pause and resume are separate, and none of them may set or lift a
+suspension. `list` covers every organization in every workspace, including those waiting for
+deletion, and exits with an error when it could not read one. `lift --cancel-deletion` keeps an
+organization whose owner asked for deletion while suspended. Release the control plane
+before the workspaces that restrict the routes.
+Proof: `org_suspension_test.go`, `suspension_test.go` and
+`org_suspension_operator_test.go`, which changes a running router's answer.
+
+### Control plane changes to a workspace's organization (27 December 2026)
+
+Removing, lowering and syncing an account member changes the workspace's `org.json` through
+`internal/cloudcp/workspaceorg`. It uses only plain files and directories, notices a save by the
+running workspace, keeps fields that it doesn't know and leaves the file with the workspace's user.
+Anything else in the file's place makes the member change fail with an error for that workspace. A
+missing `org.json` still counts as nothing to change. Provisioning is unchanged. Proof:
+`workspaceorg_test.go` and `workspace_access_test.go`.
 
 ### Usage telemetry locked by DO_NOT_TRACK (24 December 2026)
 

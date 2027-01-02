@@ -1384,6 +1384,13 @@ Returns scheduled ZFS replication jobs between Proxmox VE nodes from the current
 `POST /api/notifications/test` (admin, `settings:write`)
 Sends one test notification through a single channel per request, not all configured channels. The JSON body `method` (or `type`) selects `email`, `webhook`, or `apprise` and uses the saved configuration. `webhookId` targets one specific saved webhook. `config` tests unsaved email or Apprise settings. If alert delivery is paused, the response includes `deliveryPaused: true`. Delivery failures return `400` with JSON `error`, optional `detail`, and the queue classifier's `failureClass`.
 
+For a connection problem, the test may also return `connectionIssue`
+with `failureClass` set to `connectivity`. See
+[delivery activity](#queue-and-dead-letter-tools) for the values.
+For a refused email test, `emailRefusal` identifies which step failed.
+When only some email addresses are accepted, the test returns `400`
+with `code` set to `some_recipients_refused`. Check `detail` for the addresses.
+
 ### Email, Apprise, and Webhooks
 - `GET /api/notifications/email` (admin, `settings:read`; `settings:write` also accepted)
   - Returns the saved SMTP configuration with `password` blanked (`""`) and
@@ -1429,8 +1436,9 @@ Sends one test notification through a single channel per request, not all config
     `{"method":"webhook","webhookId":"<id>"}` to `POST /api/notifications/test`.
     Delivery errors and non-2xx webhook responses return `400` with JSON
     `error`, optional `detail`, and the queue classifier's `failureClass`.
+    Webhook tests use the same optional `connectionIssue` as a saved destination test.
 - `GET /api/notifications/webhook-templates` (admin, `settings:read`; `settings:write` also accepted)
-- `GET /api/notifications/webhook-history` (admin, `settings:read` or `settings:write`). A token without `settings:write` sees only the scheme and host of each address.
+- `GET /api/notifications/webhook-history` (admin, `settings:read` or `settings:write`). Lists the last 100 attempts to send alerts to webhooks since Pulse started, one entry for each attempt. Tests are not listed. A token without `settings:write` sees only the scheme and host of each address, including inside `errorMessage`.
 - `GET /api/notifications/email-providers` (admin, `settings:read`; `settings:write` also accepted)
 
 Email and webhook configurations accept optional `tagFilter` (an array of
@@ -1540,6 +1548,18 @@ Common reporting error codes:
     alert identifiers, outcomes, timestamps, failure classes, and redacted error
     text. Completed attempts are retained for 7 days; dead-letter attempts are
     retained for 30 days, so the response reports both windows explicitly.
+  - For a failed attempt with `failureClass` set to `connectivity`, the optional
+    `connectionIssue` identifies a name lookup (`dns`), refused connection
+    (`refused`), timeout (`timeout`) or interrupted connection (`interrupted`).
+  - For a failed email with `failureClass: rejected`, the optional
+    `emailRefusal` is `sender`, `recipient` or `message`. Older attempts
+    may lack this field. The reply text alone cannot identify the step.
+    A recipient refusal followed by a disconnect before the message body
+    can include both `emailRefusal: recipient` and `failureClass: connectivity`.
+    The retry skips the refused addresses.
+  - For `email` and `email_resolved`, `success: true` and `outcome: sent`
+    with `failureClass: rejected` mean that only some recipients were
+    accepted. Pulse keeps the delivery receipt and won’t retry that message.
   - `limit` defaults to 50 and is capped at 200.
 - `GET /api/notifications/queue/stats` (admin, `settings:read` and `monitoring:read`)
   - Returns counts for all rows still retained by the queue. Status counts have
@@ -1570,8 +1590,12 @@ Common reporting error codes:
   - Strict JSON body up to 4 KiB: `id` (36-byte unique identifier), `level` (`info`, `warning`, or `critical`), and optional `tags` (up to 32 entries of at most 64 bytes each).
 - `GET /api/notifications/rehearsals/{id}` (org manager or admin, `settings:read` or `settings:write`)
   - Returns one delivery rehearsal and its per-destination outcomes.
+    A failed attempt can include `connectionIssue` even after a retry is cancelled.
+    A rejected email can include the same `emailRefusal` as the delivery log.
+    An email check that fails with `reason` set to `some_recipients_refused`
+    still allows recovery for the accepted delivery.
 - `POST /api/notifications/rehearsals/{id}/recover` (org manager or admin, `settings:write`)
-  - Re-queues recoverable failed deliveries from that rehearsal.
+  - Stops pending alerts and sends recovery only to destinations that accepted the alert.
 
 ---
 
@@ -2539,6 +2563,8 @@ Returns all defined roles.
 }
 ```
 
+`id` and `name` are required. Returns `409` (`role_exists`) when the ID is already in use.
+
 ### Update Role
 `PUT /api/admin/roles/{id}`
 Full policy replacement. [Preserve saved fields](RBAC.md#before-using-the-api).
@@ -2555,6 +2581,10 @@ Returns all users with their role assignments and, when available, mutable SSO p
 ```json
 { "roleIds": ["alert-manager", "viewer"] }
 ```
+
+Every role in the list must exist, or the request returns `400`
+(`unknown_role`) and changes nothing. An empty list removes all of the user's
+roles.
 
 When the active licence sets `max_users`, assigning roles to a previously
 unseated user once the seat cap is reached returns HTTP `402`
@@ -2607,7 +2637,7 @@ Admin or owner role required. The default organization cannot be updated.
 
 ### Delete Organization
 `DELETE /api/orgs/{id}` (requires `settings:write`, session auth only)
-Admin or owner role required. The default organization cannot be deleted.
+Admin or owner role required. The default organization cannot be deleted. On a hosted service, a suspended organization cannot be deleted either and returns `403 org_suspended`.
 
 ### List Members
 `GET /api/orgs/{id}/members` (requires `settings:read`)

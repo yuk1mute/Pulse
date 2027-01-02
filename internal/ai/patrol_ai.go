@@ -1275,7 +1275,7 @@ func (p *PatrolService) calculateSeedBudget() int {
 		}
 	}
 
-	contextWindow := providers.ContextWindowTokens(model)
+	contextWindow := providers.RequestContextWindowTokens(model, chat.PatrolProviderMinContextTokens)
 	if contextWindow <= 0 {
 		contextWindow = defaultContextWindow
 	}
@@ -1296,7 +1296,7 @@ func calculateSeedBudgetForContextWindow(contextWindow int) int {
 		toolEstimate         = 8_000
 		outputReserve        = 8_000
 		historyReserve       = 16_000
-		minimumSeedBudget    = 16_000
+		minimumSeedBudget    = 8_000
 		defaultContextWindow = 128_000
 	)
 
@@ -1665,9 +1665,16 @@ func (p *PatrolService) seedPrecomputeIntelligenceState(snap patrolRuntimeState,
 	// Anomalies
 	if bs != nil {
 		for _, n := range nodeSources {
-			metrics := map[string]float64{"cpu": n.cpuFraction, "memory": n.memPercent}
-			anomalies := bs.CheckResourceAnomaliesReadOnly(n.id, metrics)
+			baselineID := bs.ResolveResourceID(n.metricsID, n.id)
+			if baselineID == "" {
+				continue
+			}
+			metrics := map[string]float64{"cpu": n.cpuPercent, "memory": n.memPercent}
+			anomalies := bs.CheckResourceAnomaliesReadOnly(baselineID, metrics)
 			for i := range anomalies {
+				if n.id != "" {
+					anomalies[i].ResourceID = n.id
+				}
 				if anomalies[i].ResourceName == "" {
 					anomalies[i].ResourceName = n.name
 				}
@@ -1678,15 +1685,22 @@ func (p *PatrolService) seedPrecomputeIntelligenceState(snap patrolRuntimeState,
 			if g.template || g.status != "running" {
 				continue
 			}
+			baselineID := bs.ResolveResourceID(g.metricsID, g.id)
+			if baselineID == "" {
+				continue
+			}
 			metrics := map[string]float64{"disk": g.diskPercent}
 			if g.memoryKnown {
 				metrics["memory"] = g.memPercent
 			}
-			if g.cpuFraction > 0 {
-				metrics["cpu"] = g.cpuFraction
+			if g.cpuPercent > 0 {
+				metrics["cpu"] = g.cpuPercent
 			}
-			anomalies := bs.CheckResourceAnomaliesReadOnly(g.id, metrics)
+			anomalies := bs.CheckResourceAnomaliesReadOnly(baselineID, metrics)
 			for i := range anomalies {
+				if g.id != "" {
+					anomalies[i].ResourceID = g.id
+				}
 				if anomalies[i].ResourceName == "" {
 					anomalies[i].ResourceName = g.name
 				}
@@ -1694,9 +1708,16 @@ func (p *PatrolService) seedPrecomputeIntelligenceState(snap patrolRuntimeState,
 			intel.anomalies = append(intel.anomalies, anomalies...)
 		}
 		for _, s := range storageSources {
+			baselineID := bs.ResolveResourceID(s.metricsID, s.id)
+			if baselineID == "" {
+				continue
+			}
 			metrics := map[string]float64{"usage": s.usagePercent}
-			anomalies := bs.CheckResourceAnomaliesReadOnly(s.id, metrics)
+			anomalies := bs.CheckResourceAnomaliesReadOnly(baselineID, metrics)
 			for i := range anomalies {
+				if s.id != "" {
+					anomalies[i].ResourceID = s.id
+				}
 				if anomalies[i].ResourceName == "" {
 					anomalies[i].ResourceName = s.name
 				}
@@ -1742,7 +1763,11 @@ func (p *PatrolService) seedPrecomputeIntelligenceState(snap patrolRuntimeState,
 			})
 		}
 		for _, n := range nodeSources {
-			if pts := mh.GetNodeMetrics(n.id, "memory", 48*time.Hour); len(pts) >= 5 {
+			pts := mh.GetNodeMetrics(n.metricsID, "memory", 48*time.Hour)
+			if len(pts) < 5 && n.id != n.metricsID {
+				pts = mh.GetNodeMetrics(n.id, "memory", 48*time.Hour)
+			}
+			if len(pts) >= 5 {
 				addForecast(n.id, n.name, "memory", pts, n.memPercent)
 			}
 		}
@@ -1751,11 +1776,19 @@ func (p *PatrolService) seedPrecomputeIntelligenceState(snap patrolRuntimeState,
 				continue
 			}
 			if g.memoryKnown {
-				if pts := mh.GetGuestMetrics(g.id, "memory", 48*time.Hour); len(pts) >= 5 {
+				pts := mh.GetGuestMetrics(g.metricsID, "memory", 48*time.Hour)
+				if len(pts) < 5 && g.id != g.metricsID {
+					pts = mh.GetGuestMetrics(g.id, "memory", 48*time.Hour)
+				}
+				if len(pts) >= 5 {
 					addForecast(g.id, g.name, "memory", pts, g.memPercent)
 				}
 			}
-			if pts := mh.GetGuestMetrics(g.id, "disk", 48*time.Hour); len(pts) >= 5 {
+			pts := mh.GetGuestMetrics(g.metricsID, "disk", 48*time.Hour)
+			if len(pts) < 5 && g.id != g.metricsID {
+				pts = mh.GetGuestMetrics(g.id, "disk", 48*time.Hour)
+			}
+			if len(pts) >= 5 {
 				addForecast(g.id, g.name, "disk", pts, g.diskPercent)
 			}
 		}
@@ -1786,15 +1819,15 @@ func (p *PatrolService) seedPrecomputeIntelligenceState(snap patrolRuntimeState,
 
 // seedResourceInventory builds the node, guest, docker, storage, ceph, and PBS sections.
 type patrolNodeInventoryRow struct {
-	id, name, status string
-	cpu, mem, disk   float64
-	load             []float64
-	uptimeSeconds    int64
-	pendingUpdates   int
+	id, metricsID, name, status string
+	cpu, mem, disk              float64
+	load                        []float64
+	uptimeSeconds               int64
+	pendingUpdates              int
 }
 
 type patrolGuestInventoryRow struct {
-	id                        string
+	id, metricsID             string
 	name, gType, node, status string
 	cpu, mem, disk            float64
 	memory                    patrolGuestMemoryReading
@@ -1884,19 +1917,19 @@ type patrolPhysicalDiskRow struct {
 }
 
 type patrolPrecomputeNodeSource struct {
-	id, name    string
-	cpuFraction float64
-	memPercent  float64
+	id, metricsID, name string
+	cpuPercent          float64
+	memPercent          float64
 }
 
 type patrolPrecomputeGuestSource struct {
-	id, name    string
-	template    bool
-	status      string
-	cpuFraction float64
-	memPercent  float64
-	memoryKnown bool
-	diskPercent float64
+	id, metricsID, name string
+	template            bool
+	status              string
+	cpuPercent          float64
+	memPercent          float64
+	memoryKnown         bool
+	diskPercent         float64
 }
 
 type patrolPrecomputeStorageSource struct {
@@ -1919,6 +1952,7 @@ func patrolNodeInventoryRows(snap patrolRuntimeState, scopedSet map[string]bool)
 			}
 			scopedNodes = append(scopedNodes, patrolNodeInventoryRow{
 				id:             nv.ID(),
+				metricsID:      nv.SourceID(),
 				name:           nv.Name(),
 				status:         string(nv.Status()),
 				cpu:            nv.CPUPercent(),
@@ -1965,6 +1999,7 @@ func patrolGuestInventoryRows(snap patrolRuntimeState, scopedSet map[string]bool
 			_, hasProxmox := vmv.SourceStatus(unifiedresources.SourceProxmox)
 			guests = append(guests, patrolGuestInventoryRow{
 				id:            vmv.ID(),
+				metricsID:     vmv.SourceID(),
 				name:          vmv.Name(),
 				gType:         "VM",
 				node:          vmv.Node(),
@@ -1990,6 +2025,7 @@ func patrolGuestInventoryRows(snap patrolRuntimeState, scopedSet map[string]bool
 			_, hasProxmox := ctv.SourceStatus(unifiedresources.SourceProxmox)
 			guests = append(guests, patrolGuestInventoryRow{
 				id:            ctv.ID(),
+				metricsID:     ctv.SourceID(),
 				name:          ctv.Name(),
 				gType:         "Container",
 				node:          ctv.Node(),
@@ -2629,10 +2665,11 @@ func patrolPrecomputeNodeSources(snap patrolRuntimeState, scopedSet map[string]b
 	rows := make([]patrolPrecomputeNodeSource, 0, len(nodeRows))
 	for _, n := range nodeRows {
 		rows = append(rows, patrolPrecomputeNodeSource{
-			id:          n.id,
-			name:        n.name,
-			cpuFraction: n.cpu / 100,
-			memPercent:  n.mem,
+			id:         n.id,
+			metricsID:  n.metricsID,
+			name:       n.name,
+			cpuPercent: n.cpu,
+			memPercent: n.mem,
 		})
 	}
 	return rows
@@ -2644,10 +2681,11 @@ func patrolPrecomputeGuestSources(snap patrolRuntimeState, scopedSet map[string]
 	for _, guest := range guestRows {
 		rows = append(rows, patrolPrecomputeGuestSource{
 			id:          guest.id,
+			metricsID:   guest.metricsID,
 			name:        guest.name,
 			template:    false,
 			status:      guest.status,
-			cpuFraction: guest.cpu / 100,
+			cpuPercent:  guest.cpu,
 			memPercent:  guest.mem,
 			memoryKnown: guest.memory.pressureKnown,
 			diskPercent: guest.disk,
@@ -2726,6 +2764,20 @@ func patrolResolvedAlertsInScope(snap patrolRuntimeState, scopedSet map[string]b
 	return alerts
 }
 
+// patrolUnreachablePlatforms names the TrueNAS and vSphere connections with an
+// active connection alert. They never enter ConnectionHealth, so without them
+// Patrol is told that everything is connected during their outage.
+func patrolUnreachablePlatforms(snap patrolRuntimeState) []string {
+	var names []string
+	for _, alert := range snap.ActiveAlerts {
+		if alert.Type == "connection-degraded" &&
+			(strings.HasPrefix(alert.ResourceID, "truenas:") || strings.HasPrefix(alert.ResourceID, "vmware:")) {
+			names = append(names, triageResourceName(alert.ResourceName, alert.ResourceID))
+		}
+	}
+	return names
+}
+
 func patrolConnectionHealthEntries(snap patrolRuntimeState, scopedSet map[string]bool) []patrolConnectionHealthEntry {
 	if len(snap.ConnectionHealth) == 0 {
 		return nil
@@ -2793,8 +2845,13 @@ func (p *PatrolService) seedResourceInventoryState(snap patrolRuntimeState, scop
 					if n.pendingUpdates > 0 {
 						updates = fmt.Sprintf("%d", n.pendingUpdates)
 					}
-					sb.WriteString(seedf("| %s | %s | %s | %.0f%% | %.0f%% | %.0f%% | %s | %s | %s |\n",
-						n.name, patrolSeedID(n.id), n.status, n.cpu, n.mem, n.disk, load, uptime, updates))
+					cpu, mem, disk := fmt.Sprintf("%.0f%%", n.cpu), fmt.Sprintf("%.0f%%", n.mem), fmt.Sprintf("%.0f%%", n.disk)
+					if strings.EqualFold(n.status, "offline") && n.cpu == 0 && n.mem == 0 && n.disk == 0 {
+						// Nothing was read, which is not the same as idle and empty.
+						cpu, mem, disk, uptime = "unknown", "unknown", "unknown", "—"
+					}
+					sb.WriteString(seedf("| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+						n.name, patrolSeedID(n.id), n.status, cpu, mem, disk, load, uptime, updates))
 				}
 				sb.WriteString("\n")
 			}
@@ -3373,23 +3430,22 @@ func (p *PatrolService) seedHealthAndAlertsState(snap patrolRuntimeState, scoped
 	}
 
 	// --- Connection Health ---
-	if entries := patrolConnectionHealthEntries(snap, runSet); len(entries) > 0 {
-		allConnected := true
-		var disconnected []string
+	entries := patrolConnectionHealthEntries(snap, runSet)
+	disconnected := patrolUnreachablePlatforms(snap)
+	if total := len(entries) + len(disconnected); total > 0 {
 		for _, entry := range entries {
 			if !entry.healthy {
-				allConnected = false
 				disconnected = append(disconnected, entry.resourceID)
 			}
 		}
 		sb.WriteString("# Connections\n")
-		if allConnected {
-			sb.WriteString(fmt.Sprintf("All %d instances connected.\n", len(entries)))
+		if len(disconnected) == 0 {
+			sb.WriteString(fmt.Sprintf("All %d instances connected.\n", total))
 		} else {
 			sort.Strings(disconnected)
 			sb.WriteString(seedf("Disconnected: %s\n", strings.Join(disconnected, ", ")))
 			sb.WriteString(fmt.Sprintf("Connected: %d/%d\n",
-				len(entries)-len(disconnected), len(entries)))
+				total-len(disconnected), total))
 		}
 		sb.WriteString("\n")
 	}

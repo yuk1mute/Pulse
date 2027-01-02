@@ -2,6 +2,14 @@
 // This replaces the three separate auth utilities (api.ts, auth.ts, authInterceptor.ts)
 
 import { logger } from '@/utils/logger';
+import {
+  notificationConnectionIssue,
+  type NotificationConnectionIssue,
+} from '@/utils/notificationConnectionIssue';
+import {
+  notificationEmailRefusal,
+  type NotificationEmailRefusal,
+} from '@/utils/notificationEmailRefusal';
 import { STORAGE_KEYS } from '@/utils/localStorage';
 import { getServerNow, observeServerDateHeader } from '@/utils/relativeTimeClock';
 
@@ -155,6 +163,8 @@ type APIErrorShape = Error & {
   detail?: string;
   details?: APIErrorDetails;
   failureClass?: string;
+  connectionIssue?: NotificationConnectionIssue;
+  emailRefusal?: NotificationEmailRefusal;
   feature?: string;
   requiredScope?: string;
   upgrade_url?: string;
@@ -197,6 +207,8 @@ async function createAPIErrorFromResponse(
   let errorDetail: string | undefined;
   let errorDetails: APIErrorDetails | undefined;
   let errorFailureClass: string | undefined;
+  let connectionIssue: NotificationConnectionIssue | undefined;
+  let emailRefusal: NotificationEmailRefusal | undefined;
   let errorFeature: string | undefined;
   let errorRequiredScope: string | undefined;
   let errorUpgradeUrl: string | undefined;
@@ -213,6 +225,8 @@ async function createAPIErrorFromResponse(
     errorCode = sanitizeBoundedText(jsonError.code, MAX_API_ERROR_CODE_LENGTH) ?? undefined;
     errorDetails = sanitizeAPIErrorDetails(jsonError.details);
     errorFailureClass = sanitizeBoundedText(jsonError.failureClass, 64) ?? undefined;
+    connectionIssue = notificationConnectionIssue(errorFailureClass, jsonError.connectionIssue);
+    emailRefusal = notificationEmailRefusal(errorFailureClass, jsonError.emailRefusal);
     errorRequiredScope = sanitizeBoundedText(jsonError.requiredScope, 128) ?? undefined;
     errorFeature = sanitizeBoundedText(jsonError.feature, 128) ?? undefined;
     errorUpgradeUrl = sanitizeBoundedText(jsonError.upgrade_url, 2048) ?? undefined;
@@ -260,6 +274,12 @@ async function createAPIErrorFromResponse(
   }
   if (errorFailureClass) {
     err.failureClass = errorFailureClass;
+  }
+  if (connectionIssue) {
+    err.connectionIssue = connectionIssue;
+  }
+  if (emailRefusal) {
+    err.emailRefusal = emailRefusal;
   }
   if (errorRequiredScope) {
     err.requiredScope = errorRequiredScope;

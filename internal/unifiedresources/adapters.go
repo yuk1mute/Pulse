@@ -2014,6 +2014,7 @@ func resourceFromVMWithBundle(vm *models.VM, bundle *proxmoxGuestIngestBundle) (
 		AgentVersion:       vm.AgentVersion,
 		NetworkInterfaces:  convertGuestInterfaces(vm.NetworkInterfaces),
 		Accelerators:       cloneStringSlice(vm.Accelerators),
+		DiskVolumes:        cloneStringSlice(vm.DiskVolumes),
 		Disks:              convertDisks(vm.Disks),
 		SwapUsed:           vm.Memory.SwapUsed,
 		SwapTotal:          vm.Memory.SwapTotal,
@@ -3451,6 +3452,7 @@ func resourceFromKubernetesNode(cluster models.KubernetesCluster, node models.Ku
 	clusterName := kubernetesClusterDisplayName(cluster)
 	metrics := metricsFromKubernetesNode(cluster, node, linkedHost)
 	uptimeSeconds := int64(0)
+	ready := node.Ready
 	var temperature *float64
 	if linkedHost != nil {
 		uptimeSeconds = linkedHost.UptimeSeconds
@@ -3474,7 +3476,7 @@ func resourceFromKubernetesNode(cluster models.KubernetesCluster, node models.Ku
 			Version:                 cluster.Version,
 			NodeUID:                 node.UID,
 			NodeName:                node.Name,
-			Ready:                   node.Ready,
+			Ready:                   &ready,
 			Unschedulable:           node.Unschedulable,
 			Roles:                   append([]string(nil), node.Roles...),
 			KubeletVersion:          node.KubeletVersion,
@@ -3493,6 +3495,18 @@ func resourceFromKubernetesNode(cluster models.KubernetesCluster, node models.Ku
 			MetricCapabilities:      cloneKubernetesMetricCapabilities(capabilities),
 		},
 		Tags: append([]string(nil), node.Roles...),
+	}
+	if !node.Ready {
+		resource.Incidents = []ResourceIncident{{
+			Provider:                      string(SourceK8s),
+			NativeID:                      firstNonEmpty(node.UID, node.Name),
+			Code:                          KubernetesNodeNotReadyIncidentCode,
+			Severity:                      storagehealth.RiskWarning,
+			Source:                        string(SourceK8s),
+			Summary:                       "Kubernetes says node " + node.Name + " isn't ready",
+			ConfirmationsRequired:         2,
+			RecoveryConfirmationsRequired: 2,
+		}}
 	}
 	identity := ResourceIdentity{
 		MachineID: strings.TrimSpace(node.MachineID),

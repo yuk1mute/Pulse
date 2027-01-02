@@ -301,17 +301,15 @@ func (e *PulseToolExecutor) executeGetBaselines(_ context.Context, args map[stri
 
 	if resourceID != "" {
 		response.ResourceID = resourceID
-		cpuBaseline := e.baselineProvider.GetBaseline(resourceID, "cpu")
-		memBaseline := e.baselineProvider.GetBaseline(resourceID, "memory")
-
-		if cpuBaseline != nil || memBaseline != nil {
-			response.Baselines[resourceID] = make(map[string]*MetricBaseline)
-			if cpuBaseline != nil {
-				response.Baselines[resourceID]["cpu"] = cpuBaseline
+		for _, metric := range []string{"cpu", "memory", "disk"} {
+			learned := e.baselineProvider.GetBaseline(resourceID, metric)
+			if learned == nil {
+				continue
 			}
-			if memBaseline != nil {
-				response.Baselines[resourceID]["memory"] = memBaseline
+			if response.Baselines[resourceID] == nil {
+				response.Baselines[resourceID] = make(map[string]*MetricBaseline)
 			}
+			response.Baselines[resourceID][metric] = learned
 		}
 		return NewJSONResult(response.NormalizeCollections()), nil
 	}
@@ -325,17 +323,20 @@ func (e *PulseToolExecutor) executeGetBaselines(_ context.Context, args map[stri
 		if err != nil {
 			return NewErrorResult(err), nil
 		}
+		// Baselines are keyed by source ID. Older stores used the bare VMID.
 		for _, vm := range rs.VMs() {
 			typeIndex[fmt.Sprintf("%d", vm.VMID())] = "vm"
+			typeIndex[vm.SourceID()] = "vm"
 		}
 		for _, ct := range rs.Containers() {
 			typeIndex[fmt.Sprintf("%d", ct.VMID())] = "system-container"
+			typeIndex[ct.SourceID()] = "system-container"
 		}
 		for _, node := range rs.Nodes() {
-			if node.ID() != "" {
-				typeIndex[node.ID()] = "node"
-			}
+			typeIndex[node.ID()] = "node"
+			typeIndex[node.SourceID()] = "node"
 		}
+		delete(typeIndex, "")
 	}
 
 	for id := range baselines {
@@ -546,6 +547,50 @@ func (e *PulseToolExecutor) executeGetTemperatures(_ context.Context, args map[s
 		}
 		if len(temps.CPU)+len(temps.Disks)+len(temps.Other) > 0 {
 			results = append(results, temps)
+		}
+	}
+
+	// Disk temperatures read from SMART or a storage platform live on the disk,
+	// not in its host's sensors.
+	if e.unifiedResourceProvider != nil {
+		reported := make(map[string]bool)
+		for _, temps := range results {
+			for device := range temps.Disks {
+				reported[temps.Hostname+"/"+strings.TrimPrefix(device, "/dev/")] = true
+			}
+		}
+		disks := sortedResourcesByName(e.unifiedResourceProvider.GetByType(unifiedresources.ResourceTypePhysicalDisk))
+		parents := make(map[string]string)
+		for _, resource := range append(e.unifiedResourceProvider.GetByType(unifiedresources.ResourceTypeStorage), disks...) {
+			if resource.ParentID != nil {
+				parents[resource.ID] = *resource.ParentID
+			}
+		}
+		byHost := make(map[string]int)
+		for _, disk := range disks {
+			summary := physicalDiskSummaryFromResource(disk)
+			// A TrueNAS disk belongs to its pool, and the pool to the system.
+			hostID := parents[disk.ID]
+			if grandparent := parents[hostID]; grandparent != "" {
+				hostID = grandparent
+			}
+			device := firstNonEmptyString(summary.DevPath, resourceDisplayName(disk))
+			if summary.Temperature == nil || reported[summary.Node+"/"+strings.TrimPrefix(device, "/dev/")] ||
+				(hostFilter != "" && summary.Node != hostFilter && disk.ParentName != hostFilter && hostID != hostFilter) ||
+				(resourceFilter != "" && disk.ID != resourceFilter && parents[disk.ID] != resourceFilter && hostID != resourceFilter) {
+				continue
+			}
+			key := firstNonEmptyString(hostID, summary.Node)
+			i, seen := byHost[key]
+			if !seen {
+				i = len(results)
+				byHost[key] = i
+				results = append(results, HostTemps{
+					ResourceID: hostID, Source: "disk_inventory", Hostname: summary.Node,
+					Platform: canonicalResourcePlatform(disk), Disks: make(map[string]float64),
+				})
+			}
+			results[i].Disks[device] = float64(*summary.Temperature)
 		}
 	}
 

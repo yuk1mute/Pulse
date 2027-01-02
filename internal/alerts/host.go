@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rcourtman/pulse-go-rewrite/internal/alerts/reducer"
 	alertspecs "github.com/rcourtman/pulse-go-rewrite/internal/alerts/specs"
 	"github.com/rcourtman/pulse-go-rewrite/internal/models"
 	"github.com/rcourtman/pulse-go-rewrite/internal/storagehealth"
@@ -837,20 +836,7 @@ func (m *Manager) HandleHostOnline(host models.Host) {
 	if host.ID == "" {
 		return
 	}
-
-	resourceKey := hostResourceID(host.ID)
-	alertID := canonicalConnectivityStateID(resourceKey)
-
-	m.mu.Lock()
-	exists := m.hasActiveAlertNoLock(alertID)
-	// The host was observed online: a healthy observation ends any
-	// in-flight offline confirmation run in the core.
-	m.core.ApplyDiscrete(reducer.DiscreteSignal{ResourceID: resourceKey, Key: canonicalConnectivitySpecID(resourceKey), Matched: false, ObservedAt: m.policyNow()}, reducer.DiscreteRule{})
-	m.mu.Unlock()
-
-	if exists {
-		m.clearAlert(alertID)
-	}
+	m.clearOnlineConnectivityAlert(hostResourceID(host.ID), "host offline intent cleared")
 }
 
 func (m *Manager) clearHostEvaluationAlerts(hostID string) {
@@ -997,11 +983,12 @@ func (m *Manager) HandleHostTelemetryExpired(host models.Host) {
 	disableAllAgents, _ := m.alertPolicyTypeSwitchesNoLock("agent")
 	thresholds := m.resolveHostThresholdsNoLock(host.ID, host.LinkedNodeID, host.LinkedVMID, host.LinkedContainerID)
 	m.mu.RUnlock()
-	if !alertsEnabled || disableAllAgents || thresholds.Disabled {
-		m.clearHostRAIDAlerts(host.ID)
-		m.clearHostUnraidAlerts(host.ID)
-		m.clearHostCustomSensorAlerts(host.ID)
-		m.clearHostNativeSensorAlerts(host.ID)
+	if !alertsEnabled {
+		m.interruptAllRunsWhileDisabled()
+		return
+	}
+	if disableAllAgents || thresholds.Disabled {
+		m.clearHostEvaluationAlerts(host.ID)
 		return
 	}
 	m.closeHostAlerts(host.ID, &AlertResolution{Reason: AlertResolutionAgentSilent}, isHostStorageOperationAlert)
@@ -1206,6 +1193,8 @@ func (m *Manager) clearHostDiskAlerts(hostID string) {
 		metric := "diskTemperature"
 		if strings.HasPrefix(resourceID, diskPrefix) {
 			metric = "disk"
+		} else {
+			delete(m.hostDiskTempPendingContexts, resourceID)
 		}
 		if m.forgetSpecNoLock(resourceID, canonicalMetricSpecID(resourceID, metric), canonicalMetricStateID(resourceID, metric), now) {
 			intentChanged = true
@@ -1607,26 +1596,63 @@ func (m *Manager) clearGuestMetricAlerts(guestID string, metrics ...string) int 
 	return cleared
 }
 
+func (m *Manager) forgetUnseenDiskMetricPendingNoLock(seen map[string]struct{}, match func(string) bool) bool {
+	pendingResources := make(map[string]struct{})
+	if m.core != nil {
+		m.core.CollectPendingResourceIDs(pendingResources, match)
+	}
+	diskSignal := MetricAlertIntentSignal("disk")
+	for _, pending := range m.intentPending {
+		if pending.Signal == diskSignal && match(pending.ResourceID) {
+			pendingResources[pending.ResourceID] = struct{}{}
+		}
+	}
+	if len(pendingResources) == 0 {
+		return false
+	}
+	now := m.policyNow()
+	intentChanged := false
+	for resourceID := range pendingResources {
+		if seen != nil {
+			if _, exists := seen[resourceID]; exists {
+				continue
+			}
+		}
+		if m.forgetSpecNoLock(resourceID, canonicalMetricSpecID(resourceID, "disk"), canonicalMetricStateID(resourceID, "disk"), now) {
+			intentChanged = true
+		}
+	}
+	return intentChanged
+}
+
 func (m *Manager) cleanupGuestDiskAlerts(guestID string, seen map[string]struct{}) int {
 	if guestID == "" {
 		return 0
 	}
 
 	prefix := fmt.Sprintf("%s-disk-", guestID)
+	matchesGuestDisk := func(resourceID string) bool {
+		return strings.HasPrefix(resourceID, prefix) || guestDiskAlertBelongsToGuest(resourceID, guestID)
+	}
 
 	var clears alertClearDiagnostics
+	cleared := 0
+	intentChanged := false
 	m.mu.Lock()
 	defer func() {
 		m.mu.Unlock()
+		if intentChanged && cleared == 0 {
+			m.saveActiveAlertsAsync("guest-disk-pending-cleared")
+		}
 		clears.emit()
 	}()
 
-	cleared := 0
+	intentChanged = m.forgetUnseenDiskMetricPendingNoLock(seen, matchesGuestDisk)
 	for storageKey, alert := range m.activeAlerts {
 		if alert == nil || isIndependentResourceAlert(alert) {
 			continue
 		}
-		if !strings.HasPrefix(alert.ResourceID, prefix) && !guestDiskAlertBelongsToGuest(alert.ResourceID, guestID) {
+		if !matchesGuestDisk(alert.ResourceID) {
 			continue
 		}
 		if seen != nil {
@@ -1660,12 +1686,19 @@ func (m *Manager) cleanupHostDiskAlerts(host models.Host, seen map[string]struct
 	prefix := fmt.Sprintf("%s/disk:", hostResourceID(host.ID))
 
 	var clears alertClearDiagnostics
+	intentChanged := false
 	m.mu.Lock()
 	defer func() {
 		m.mu.Unlock()
+		if intentChanged {
+			m.saveActiveAlertsAsync("host-disk-pending-cleared")
+		}
 		clears.emit()
 	}()
 
+	intentChanged = m.forgetUnseenDiskMetricPendingNoLock(seen, func(resourceID string) bool {
+		return strings.HasPrefix(resourceID, prefix)
+	})
 	for storageKey, alert := range m.activeAlerts {
 		if alert == nil || isIndependentResourceAlert(alert) || !strings.HasPrefix(alert.ResourceID, prefix) {
 			continue
@@ -1952,8 +1985,6 @@ func (m *Manager) clearHostRAIDAlerts(hostID string) {
 		return
 	}
 
-	resourcePrefix := hostResourceID(hostID) + "/raid:"
-
 	var clears alertClearDiagnostics
 	m.mu.Lock()
 	defer func() {
@@ -1963,10 +1994,7 @@ func (m *Manager) clearHostRAIDAlerts(hostID string) {
 	m.resetHostRAIDAbsencesNoLock(hostID)
 
 	for storageKey, alert := range m.activeAlerts {
-		if alert == nil || alert.Type != "raid" {
-			continue
-		}
-		if strings.HasPrefix(alert.ResourceID, resourcePrefix) || strings.HasPrefix(alert.CanonicalSpecID, resourcePrefix) {
+		if hostRAIDAlertArrayKey(alert, hostID) != "" {
 			clears.resolveNoLock(m, storageKey)
 		}
 	}

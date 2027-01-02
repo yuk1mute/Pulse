@@ -121,7 +121,8 @@ func (q *NotificationQueue) deliveryReceiptWithEpoch(alert *alerts.Alert, destin
 	var at, nanos, resolved, successOrder int64
 	var rank int
 	var epoch string
-	err := q.db.QueryRow(`SELECT r.delivered_at,r.delivered_nanos,r.severity,r.delivery_epoch,r.resolved_at,r.success_order FROM notification_delivery_receipts r JOIN notification_destination_state s ON s.destination_key=r.destination_key AND s.epoch=r.delivery_epoch WHERE r.alert_id=? AND r.alert_start_nanos=? AND r.destination_key=? AND r.retired_at=0 LIMIT 1`, alert.ID, alert.StartTime.UnixNano(), destination).Scan(&at, &nanos, &rank, &epoch, &resolved, &successOrder)
+	var recipients emailRecipientSet
+	err := q.db.QueryRow(`SELECT r.delivered_at,r.delivered_nanos,r.severity,r.delivery_epoch,r.resolved_at,r.success_order,r.email_recipients FROM notification_delivery_receipts r JOIN notification_destination_state s ON s.destination_key=r.destination_key AND s.epoch=r.delivery_epoch WHERE r.alert_id=? AND r.alert_start_nanos=? AND r.destination_key=? AND r.retired_at=0 LIMIT 1`, alert.ID, alert.StartTime.UnixNano(), destination).Scan(&at, &nanos, &rank, &epoch, &resolved, &successOrder, &recipients)
 	found := err == nil
 	if err == sql.ErrNoRows {
 		err = nil
@@ -130,7 +131,7 @@ func (q *NotificationQueue) deliveryReceiptWithEpoch(alert *alerts.Alert, destin
 	future := found && (at > time.Now().Unix() || nanos > time.Now().UnixNano())
 	if found {
 		levels := map[int]alerts.AlertLevel{1: alerts.AlertLevelInfo, 2: alerts.AlertLevelWarning, 3: alerts.AlertLevelCritical}
-		record = notificationRecord{successOrder: successOrder, lastSent: cooldownReceiptTime(at), level: levels[rank], alertStart: alert.StartTime, resolved: resolved > 0}
+		record = notificationRecord{recipients: recipients, successOrder: successOrder, lastSent: cooldownReceiptTime(at), level: levels[rank], alertStart: alert.StartTime, resolved: resolved > 0}
 		if nanos > 0 && time.Unix(0, nanos).After(record.lastSent) {
 			record.lastSent = time.Unix(0, nanos)
 		}
@@ -143,6 +144,7 @@ func (q *NotificationQueue) deliveryReceiptWithEpoch(alert *alerts.Alert, destin
 			found = false
 			record = notificationRecord{}
 		} else if ackFound {
+			record.recipients = ack.recipients.including(record.recipients, found)
 			found = true
 			epoch = ackEpoch
 			if ack.lastSent.After(record.lastSent) {
@@ -156,6 +158,13 @@ func (q *NotificationQueue) deliveryReceiptWithEpoch(alert *alerts.Alert, destin
 				record.resolved = ack.resolved
 				record.successOrder = ack.successOrder
 			}
+		}
+	}
+	if found {
+		key := notificationReceiptPin{alert.ID, alert.StartTime.UnixNano(), destination, epoch}
+		if through, ok := q.unsavedRecoveries[key]; ok && record.successOrder <= through {
+			found = false
+			record = notificationRecord{}
 		}
 	}
 	q.mu.RUnlock()
@@ -368,7 +377,6 @@ func (n *NotificationManager) retireMemoryDestinationsLocked(keys []string) {
 		for key := range n.deliveryReceipts {
 			if strings.HasSuffix(key, "\x00"+old) {
 				delete(n.deliveryReceipts, key)
-				delete(n.deliveryReceiptLevels, key)
 			}
 		}
 	}
@@ -493,7 +501,7 @@ func (q *NotificationQueue) cleanupDeliveryReceipts() {
 			logDiagnostic()
 		}
 	}()
-	pins, pinDiagnostics, err := q.recoveryPinsLocked()
+	pins, pinDiagnostics, err := q.recoveryPinsLocked(nil)
 	diagnostics = append(diagnostics, pinDiagnostics...)
 	if err != nil {
 		inspectErr := err
@@ -576,10 +584,30 @@ type notificationRecoveryPins struct {
 // Build once per pass. Unreadable rows conservatively pin their identifiable
 // destination or provider type, rather than poisoning unrelated providers or
 // pretending corrupt pending recovery data contains no obligations.
-func (q *NotificationQueue) recoveryPinsLocked() (notificationRecoveryPins, []func(), error) {
+// With no admission in progress, retain stopped rows a user can still
+// retry. For admission, read only scheduled or active work that could
+// contain one of these alerts. Always match occurrence and destination
+// from the decoded row.
+func (q *NotificationQueue) recoveryPinsLocked(alertIDs []string) (notificationRecoveryPins, []func(), error) {
 	pins := notificationRecoveryPins{make(map[notificationReceiptPin]bool), make(map[notificationReceiptPin]bool), make(map[string]bool)}
 	var diagnostics []func()
-	rows, err := q.db.Query(`SELECT type,alerts,config,receipt_epoch FROM notification_queue WHERE type LIKE '%_resolved' AND status IN ('pending','sending','dlq','failed')`)
+	const recoveries = `SELECT type,alerts,config,receipt_epoch FROM notification_queue WHERE type LIKE '%_resolved' AND `
+	query := recoveries + `status IN ('pending','sending')`
+	var args []any
+	if alertIDs == nil {
+		query = recoveries + `status IN ('pending','sending','dlq','failed')`
+	} else if len(alertIDs) == 1 {
+		// A live clear normally concerns one alert. Use the same JSON
+		// encoding as enqueue to skip unrelated rows before decoding them.
+		// A matching string alone never suppresses a recovery.
+		id, err := json.Marshal(alertIDs[0])
+		if err != nil {
+			return pins, diagnostics, err
+		}
+		query += ` AND instr(alerts, ?) > 0`
+		args = append(args, string(id))
+	}
+	rows, err := q.db.Query(query, args...)
 	if err != nil {
 		return pins, diagnostics, err
 	}
@@ -1328,19 +1356,39 @@ func (q *NotificationQueue) deleteDeliveryReceiptEpoch(id string, start time.Tim
 	if len(queueIDs) > 0 {
 		queueID = queueIDs[0]
 	}
+	key := notificationReceiptPin{id, start.UnixNano(), destination, epoch}
 	order, err := q.receiptSuccessOrderLocked(queueID)
-	if err != nil {
-		return err
+	if err == nil {
+		err = q.deleteReceiptThroughLocked(key, order)
 	}
+	if err != nil && queueID == "" {
+		// A direct send has no queue row that can retry local settlement.
+		// Even the sequence reservation can fail on a read-only store.
+		// Bound the removal now, under the same lock as provider success,
+		// so a later repair cannot remove a newer firing.
+		if order == 0 {
+			if readErr := q.db.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM sqlite_sequence WHERE name='notification_audit'`).Scan(&order); readErr != nil {
+				return errors.Join(err, readErr)
+			}
+		}
+		if q.unsavedRecoveries == nil {
+			q.unsavedRecoveries = make(map[notificationReceiptPin]int64)
+		}
+		q.unsavedRecoveries[key] = order
+	}
+	return err
+}
+
+func (q *NotificationQueue) deleteReceiptThroughLocked(key notificationReceiptPin, order int64) error {
 	tx, err := q.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := updateAcknowledgedFirings(tx, id, start, destination, epoch, nil, true, order); err != nil {
+	if err := updateAcknowledgedFirings(tx, key.id, time.Unix(0, key.start), key.dest, key.epoch, nil, true, order); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM notification_delivery_receipts WHERE alert_id=? AND alert_start_nanos=? AND destination_key=? AND delivery_epoch=? AND success_order<=?`, id, start.UnixNano(), destination, epoch, order); err != nil {
+	if _, err := tx.Exec(`DELETE FROM notification_delivery_receipts WHERE alert_id=? AND alert_start_nanos=? AND destination_key=? AND delivery_epoch=? AND success_order<=?`, key.id, key.start, key.dest, key.epoch, order); err != nil {
 		return err
 	}
 	return tx.Commit()

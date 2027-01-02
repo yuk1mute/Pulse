@@ -51,8 +51,15 @@ func TestEmailSubjectIdentitySingle(t *testing.T) {
 			if subject != tc.want {
 				t.Fatalf("subject = %q, want %q", subject, tc.want)
 			}
-			if !strings.Contains(text, "- Node: "+alertNodeDisplay(a)) || !strings.Contains(html, "CPU") {
-				t.Fatal("identity repair lost the full original body")
+			if node := alertNodeDisplay(a); node != "" {
+				if !strings.Contains(text, "- Node: "+node) || !strings.Contains(html, node) {
+					t.Fatal("identity repair lost the host in the body")
+				}
+			} else if strings.Contains(text, "- Node:") || strings.Contains(html, ">Node</span>") {
+				t.Fatal("the body has an empty node row")
+			}
+			if !strings.Contains(html, "CPU") {
+				t.Fatal("identity repair lost the alert type")
 			}
 			if !reflect.DeepEqual(a, before) {
 				t.Fatal("subject construction mutated the incident")
@@ -169,7 +176,7 @@ func TestEmailSubjectIdentityLiteralEncodedWord(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, attachments := range [][]EmailAttachment{nil, {{Filename: "report.txt", Data: []byte("safe")}}} {
-		raw, err := buildMultipartEmailMessageWithAttachments(addresses, subject, html, text, attachments, "", a.StartTime)
+		raw, err := buildMultipartEmailMessageWithAttachments(addresses, subject, html, text, attachments, emailMessageIdentity{}, a.StartTime)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -201,7 +208,7 @@ func TestEmailSubjectIdentityMIME(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			raw, err := buildMultipartEmailMessageWithAttachments(addresses, subject, html, text, attachments, alertListThreadID([]*alerts.Alert{a}), a.StartTime)
+			raw, err := buildMultipartEmailMessageWithAttachments(addresses, subject, html, text, attachments, emailMessageIdentity{threadID: alertListThreadID([]*alerts.Alert{a})}, a.StartTime)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -347,7 +354,7 @@ func TestEmailSubjectIdentityNormalSend(t *testing.T) {
 		}
 	}
 	for _, a := range batch {
-		if err := manager.sendSingleEmailWithError(a, config); err != nil {
+		if err := manager.sendAlertEmail(notificationDeliveryJob{Type: "email", Event: eventAlert, EmailConfig: &config, Alerts: []*alerts.Alert{a}}); err != nil {
 			t.Fatal(err)
 		}
 		check(fmt.Sprintf("[Pulse Alert] %s: CPU on nginx (%s)", titleCase(string(a.Level)), a.Node), alertThreadMessageID(a.ID, a.StartTime))
@@ -376,7 +383,7 @@ func TestEmailSubjectIdentityNormalSend(t *testing.T) {
 	check("Pulse alert moved: pve1", alertThreadMessageID(moved.ID, moved.StartTime))
 	next := batch[0].Clone()
 	next.StartTime = next.StartTime.Add(time.Nanosecond)
-	if err := manager.sendSingleEmailWithError(next, config); err != nil {
+	if err := manager.sendAlertEmail(notificationDeliveryJob{Type: "email", Event: eventAlert, EmailConfig: &config, Alerts: []*alerts.Alert{next}}); err != nil {
 		t.Fatal(err)
 	}
 	nextThread := alertThreadMessageID(next.ID, next.StartTime)

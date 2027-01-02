@@ -134,14 +134,14 @@ class UpdateRecoveryDocsTest(unittest.TestCase):
         text = " ".join(section("AUTO_UPDATE", "A helper selects a Helm-chart release", "###").split())
         for phrase in (
             "`vX.Y.Z`", "`helm-chart-*`", "not the Linux server archive",
-            "does not establish", "latest-release pointer is wrong",
-            "preserve the selected tag and error", "GitHub personal access token",
+            "No asset matching", "GitHub personal access token", "revoke it",
             "bypass signatures", "unknown helper may ignore `--version`",
-            "download its installer before", "running version and service health",
+            "INSTALL.md#check-who-owns-the-update-command",
+            "running version and service health",
             "configuration, keys and history", "Do not recreate the LXC",
             "exact `PULSE_VERSION`", "installed service and paths",
             "Private Pro installations must retain their private runtime",
-            "not confirmation", "INSTALL.md#-updates", "#update-failed",
+            "INSTALL.md#-updates", "#update-failed",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
@@ -165,10 +165,24 @@ class UpdateRecoveryDocsTest(unittest.TestCase):
             "existing service and data/config paths", "default paths over a custom deployment",
             "private Pro runtime with a public build", "inside the existing Pulse LXC",
             "AUTO_UPDATE.md#a-helper-selects-a-helm-chart-release",
-            "unknown or download-failing helper", "Do not recreate the LXC",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
+
+    def test_helper_ownership_check_recognises_the_helper_the_installer_writes(self):
+        text = section("INSTALL", "Check who owns the update command", "#####")
+        command = re.search(r"```bash\n(.*?)\n```", text, re.S).group(1)
+        expected = re.search(r"It prints `(.+?)`", text).group(1)
+        installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+        helper = installer.split('> "$staged_helper" <<EOF\n', 1)[1].split("\nEOF\n", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "update"
+            for body, owned in ((helper, True), ("#!/usr/bin/env bash\nupdate_script\n", False)):
+                path.write_text(body, encoding="utf-8")
+                result = subprocess.run(["bash", "-c", command.replace("/bin/update", str(path))],
+                                        text=True, capture_output=True, timeout=10, check=True)
+                self.assertEqual(result.stdout.strip() == expected, owned)
+                self.assertEqual(path.read_text(encoding="utf-8"), body, "the check must only read")
 
     def exercise(self, recipe, **settings):
         with tempfile.TemporaryDirectory() as temporary:
@@ -440,11 +454,44 @@ class UpdateRecoveryDocsTest(unittest.TestCase):
                        "Do not rerun an update, restart or reinstall",
                        "server journal alone may not contain the installer failure",
                        "not proof that no change occurred",
-                       "Do not delete configuration backups, keys or history",
+                       "[free up space](#free-up-space-for-an-update)",
                        "do not disable TLS verification",
                        "public Community runtime", "out of public reports"):
             self.assertIn(phrase, text)
         self.assertNotRegex(text, r"journalctl\b|docker logs\b|```")
+
+    def test_free_space_steps_list_copies_without_changing_them(self):
+        raw = section("AUTO_UPDATE", "Free up space for an update", "###")
+        listing, removal = (block.strip() for block in
+                            re.findall(r"```bash\n(.*?)```", raw, re.S))
+        self.assertRegex(removal, r"^sudo rm -r /etc/pulse\.backup\.[A-Z-]+$")
+        text = " ".join(raw.split())
+        for phrase in ("without a matching `.pulse-snapshot` file", "current backup",
+                       "Don't use a wildcard", "Never delete `/etc/pulse` itself",
+                       "Do not delete keys or history"):
+            self.assertIn(phrase, text)
+        self.assertIn("unrecognised configuration backup directories unchanged",
+                      (ROOT / "install.sh").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "opt/pulse").mkdir(parents=True)
+            for name in ("pulse", "pulse.backup.20260801-120000", "pulse.backup.20261201-120000"):
+                (root / "etc" / name).mkdir(parents=True)
+                (root / "etc" / name / "system.json").write_text("{}")
+            (root / "etc/pulse.backup.20261201-120000.pulse-snapshot").write_text("owned")
+            before = sorted(root.rglob("*"))
+            command = (listing.removeprefix("sudo ").replace("/etc", f"{root}/etc")
+                       .replace("/opt", f"{root}/opt"))
+            result = subprocess.run(["bash", "-c", command], capture_output=True, text=True,
+                                    env={**os.environ, "LC_ALL": "C"})
+            self.assertEqual(sorted(root.rglob("*")), before)
+            listed = [Path(line.split("\t")[1]).name for line in result.stdout.splitlines()
+                      if "\t" in line]
+            self.assertEqual(listed, ["pulse.backup.20260801-120000",
+                                      "pulse.backup.20261201-120000",
+                                      "pulse.backup.20261201-120000.pulse-snapshot", "total"])
+            self.assertIn("cannot access", result.stderr)
 
     def test_restart_failure_entry_distinguishes_updater_and_requires_matched_backup(self):
         text = " ".join(section("AUTO_UPDATE", "Service won't restart after update", "###").split())
@@ -760,6 +807,23 @@ class UpdateRecoveryDocsTest(unittest.TestCase):
         ):
             with self.subTest(section="failed", phrase=phrase):
                 self.assertIn(phrase, failed)
+
+    def test_upgrade_v6_keeps_owned_update_and_rollback_routes(self):
+        text = " ".join(guide("UPGRADE_v6").split())
+        for phrase in (
+            "INSTALL.md#manual-update", "helper's ownership",
+            "Do not execute an absent or unknown helper",
+            "AUTO_UPDATE.md#manual-rollback", "Keep the original v5 data and keys",
+            "Never start the old server on live migrated data.",
+            "older server can also overwrite token records it cannot read",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        # The guide must not offer a generic exact-version command for an
+        # unverified helper or migrated data.
+        for shortcut in ("/bin/update --version", "./scripts/install.sh --version"):
+            with self.subTest(shortcut=shortcut):
+                self.assertNotIn(shortcut, text)
 
     def test_deployment_models_links_low_memory_lxc_extraction_stall_recovery(self):
         anchor = "AUTO_UPDATE.md#in-app-update-stalls-during-extraction-on-a-low-memory-lxc-or-small-host"

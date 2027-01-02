@@ -59,6 +59,7 @@ updates:
         exclude-patterns:
           - "modernc.org/*"
           - "github.com/crewjam/saml"
+          - "github.com/russellhaering/goxmldsig"
           - "k8s.io/*"
         update-types:
           - "minor"
@@ -80,11 +81,14 @@ updates:
       # accepts. v0.6.3 changed signed LogoutResponse, artifact-binding and
       # assertion selection behaviour that internal/api's SSO contract tests
       # pin (PR 6974), so its minor updates need their own migration proof
-      # and must not hold unrelated Go patches. go-security still covers it.
+      # and must not hold unrelated Go patches. goxmldsig checks the
+      # signatures on those messages, so it needs the same sign-in review
+      # (PR 8053 bundled it with a metrics patch). go-security covers both.
       go-saml:
         applies-to: "version-updates"
         patterns:
           - "github.com/crewjam/saml"
+          - "github.com/russellhaering/goxmldsig"
         update-types:
           - "minor"
           - "patch"
@@ -103,6 +107,15 @@ updates:
         applies-to: "security-updates"
         patterns:
           - "*"
+    # Kubernetes 0.38 needs Go 1.27, so its proposal cannot pass while Pulse
+    # builds with Go 1.26. PR 7194 went through seven revisions, all failing and
+    # each running the full native agent suite. Patch releases and security
+    # updates stay eligible. Remove this with the move to Go 1.27;
+    # test_dependabot_config.py fails if it is left behind.
+    ignore:
+      - dependency-name: "k8s.io/*"
+        update-types:
+          - "version-update:semver-minor"
 
   # The UI, the separately embedded Account portal and repository test tools
   # have independent locks and qualification. A failure in one should not hold
@@ -114,7 +127,7 @@ updates:
       day: "tuesday"
       time: "04:20"
       timezone: "Europe/London"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 3
     labels:
       - "dependencies"
       - "javascript"
@@ -126,6 +139,7 @@ updates:
         exclude-patterns:
           - "solid-js"
           - "vite-plugin-solid"
+          - "marked"
         update-types:
           - "minor"
           - "patch"
@@ -144,6 +158,17 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      # marked renders Assistant replies and release notes, and ships in the
+      # size-limited vendor-ai bundle. 18.4.5 put that bundle over its limit and
+      # held the lint-tool updates in PR 8043. Review its size and rendered
+      # output separately. npm-ui-security still covers it.
+      npm-ui-markdown:
+        applies-to: "version-updates"
+        patterns:
+          - "marked"
+        update-types:
+          - "minor"
+          - "patch"
       npm-ui-security:
         applies-to: "security-updates"
         patterns:
@@ -157,9 +182,8 @@ updates:
       - dependency-name: "typescript"
         update-types:
           - "version-update:semver-major"
-      # ESLint 10's proposed lockfile drops every js-yaml copy, which breaks the
-      # checked-in dependency-security contract. Migrate the lint stack and
-      # its lockfile together rather than accepting an isolated major bump.
+      # Migrate the lint stack, its plugins and its lockfile together rather
+      # than accepting an isolated ESLint major bump.
       - dependency-name: "eslint"
         update-types:
           - "version-update:semver-major"
@@ -175,6 +199,11 @@ updates:
         update-types:
           - "version-update:semver-major"
       - dependency-name: "@vitest/coverage-v8"
+        update-types:
+          - "version-update:semver-major"
+      # jest-dom 8 requires Vitest 5 (PR 8044). Choose its next major together
+      # with the Vitest pair above.
+      - dependency-name: "@testing-library/jest-dom"
         update-types:
           - "version-update:semver-major"
       # jsdom majors can change parser behavior and the supported Node line.

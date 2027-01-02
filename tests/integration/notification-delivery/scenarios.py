@@ -5,7 +5,7 @@ import json
 import time
 from collections import Counter
 
-from checks import channel, check_batch_visibility, exact, observed, quiet
+from checks import channel, check_batch_visibility, check_pushover_interval, exact, observed, quiet
 from pulse import ALL, now, wait
 from receivers import require
 
@@ -43,6 +43,10 @@ def grouped(p, count=4, restart=None, long_names=False):
     began = time.monotonic() - p.lab.start
     for i, t in enumerate(targets):
         name = t if count == 4 else t + '-R&D_"abc" <ops> [rack]* Ω 🔧'
+        if i == 0 and count == 4 and not restart:
+            # Leave the other three names short. One long resource must
+            # not push the whole group's readings out of the email.
+            name = t + "-" + ("m" * 237) + ".node"
         if long_names:
             # The agent correctly refuses a hostname over 256 bytes. Make a
             # large real message by grouping many valid, multibyte names.
@@ -214,6 +218,20 @@ def confirmed(p, marker, phase="alert"):
     return all(items[key] == 1 for items in occurrences(p, phase).values())
 
 
+def check_retry_identity(records, marker, peer, *, recovery=False):
+    # Include requests the receiver discarded. The separate arrival check
+    # counts physical acceptances even when two messages have the same ID.
+    for ch, key in [("email", "messageId"), ("ntfy", "sequenceId")]:
+        sends = [r for r in records if r["channel"] == ch]
+        original = [r[key] for r in sends if marker in r["text"]]
+        require(len(original) == (3 if recovery else 2), f"unexpected {ch} attempts for {marker}")
+        require(original[0] and original[0] == original[1], f"{ch} retry changed {key}")
+        if recovery:
+            require(original[2] and original[2] != original[0], f"recovery reused firing {key}")
+        other = [r[key] for r in sends if peer in r["text"]]
+        require(len(other) == 1 and other[0] and other[0] not in original, f"peer reused {key}")
+
+
 def restart(p, hard, accepted=False):
     p.destinations()
     interrupted = ALL
@@ -245,6 +263,9 @@ def restart(p, hard, accepted=False):
     p.browser("restarted")
     exact(p, "next-target")
     require(confirmed(p, "restart-target", "resolved"), "missing recovery after restart")
+    if hard:
+        check_retry_identity(p.lab.records, "restart-target", "next-target", recovery=True)
+        check_pushover_interval(p.lab.records, "restart-target")
     exact(p, "restart-target", 2)
 
 
@@ -338,13 +359,30 @@ def uncertain(p, mode="lost-ack"):
     p.snapshot("before-retry")
     p.report("still-works")
     observed(p, "still-works", timeout=12)
-    p.browser("unconfirmed")
+    p.browser("unconfirmed", detail=mode == "incomplete")
     observed(p, "reply-lost")
     quiet(p)
     p.snapshot("unconfirmed")
-    p.browser("uncertain")
+    p.browser("uncertain", detail=mode == "incomplete")
     exact(p, "still-works")
     require(confirmed(p, "reply-lost"), "missing recorded send after a lost reply")
+    if mode == "incomplete":
+        # The HTTP body ended early but these services returned a complete receipt.
+        entries = p.audit()
+        for c in ("ntfy", "gotify", "pushover", "telegram", "slack"):
+            require(p.lab.count(c, "reply-lost", False) == 1, f"{c} retried a confirmed post")
+            sends = [
+                e
+                for e in entries
+                if channel(e) == c and "agent:reply-lost::metric-threshold:cpu" in e["alertIds"]
+            ]
+            require(
+                len(sends) == 1 and sends[0]["success"] and sends[0]["attempts"] == 1,
+                f"{c} missed a complete receipt",
+            )
+    else:
+        check_retry_identity(p.lab.records, "reply-lost", "still-works")
+        check_pushover_interval(p.lab.records, "reply-lost")
     exact(p, "reply-lost")
 
 
@@ -616,6 +654,35 @@ def warning(p):
     p.browser("warning-cleared")
 
 
+def check_warning_cycles(p, cycles):
+    """A repair or dismissal must close the warning at every receiver."""
+    system = "pulse-system-notification-delivery"
+    for phase in ("alert", "resolved"):
+        for ch, counts in occurrences(p, phase).items():
+            require(
+                counts[system] == cycles,
+                f"{ch} expected {cycles} delivery warning {phase} messages, got {counts[system]}",
+            )
+
+    # Both warnings reuse the same ID. Match each all-clear to its own
+    # occurrence at the destination tested between the warning and Retry.
+    events = []
+    for row in p.lab.records:
+        if row["channel"] != "generic" or not row["accepted"] or row.get("test"):
+            continue
+        body = json.loads(row["text"])
+        for alert in body.get("alerts", []):
+            if alert.get("id") == system:
+                require(alert.get("startTime"), "saved webhook warning missing its start time")
+                events.append((body.get("event"), alert["startTime"]))
+    starts = [start for event, start in events if event == "alert"]
+    expected = [(event, start) for start in starts for event in ("alert", "resolved")]
+    require(
+        len(starts) == len(set(starts)) == cycles and events == expected,
+        f"saved webhook warnings and recoveries must match by start time: {events}",
+    )
+
+
 def operator_actions(p):
     """Exercise the real retention controls against only the fake receivers."""
     p.destinations()
@@ -653,6 +720,7 @@ def operator_actions(p):
     quiet(p)
     recovered = p.snapshot("after-repair")
     require(not recovered["health"]["queue"]["attention_required"], "retry left a warning")
+    check_warning_cycles(p, 1)
     p.browser("repaired", detail=True)
     for member in members:
         exact(p, member, 1)
@@ -668,6 +736,7 @@ def operator_actions(p):
     p.report("new-after-dismiss")
     observed(p, "new-after-dismiss")
     quiet(p)
+    check_warning_cycles(p, 2)
     p.browser("dismissed")
     exact(p, "new-after-dismiss")
     exact(p, "dismissed-target", 0, ["generic"])
@@ -772,6 +841,19 @@ def flap_restart(p):
     require(not early, f"sent before the original flapping pause ended: {early}")
 
 
+def check_maintenance_recovery(p, settle, deadline):
+    for channel_id in p.channels:
+        times = [
+            row["wall"]
+            for row in p.lab.records
+            if row["accepted"] and row["channel"] == channel_id and "second-live" in row["text"]
+        ]
+        require(
+            len(times) == 2 and times[0] < settle.timestamp() <= times[1] < deadline.timestamp(),
+            f"{channel_id} expected one recovery between {settle} and {deadline}, got {times}",
+        )
+
+
 def policy(p, timed=False):
     p.destinations()
     p.configure(
@@ -854,9 +936,9 @@ def policy(p, timed=False):
     if timed:
         # A maintenance window can close an alert without a healthy reading.
         # Pulse gives it five minutes to come back, beginning at the first
-        # post-window check. The queue checks held deliveries once a minute.
+        # post-window check. Allow several delivery ticks for both deadlines.
         settle = maintenance_end + dt.timedelta(minutes=5)
-        deadline = settle + dt.timedelta(seconds=135)
+        deadline = settle + dt.timedelta(seconds=30)
         while now() < deadline:
             if now() < settle:
                 exact(p, "second-live", 1)
@@ -869,16 +951,7 @@ def policy(p, timed=False):
             p.report("first-live", 10)
             time.sleep(10)
         observed(p, "second-live", 2, timeout=2)
-        for channel_id in p.channels:
-            times = [
-                row["wall"]
-                for row in p.lab.records
-                if row["accepted"] and row["channel"] == channel_id and "second-live" in row["text"]
-            ]
-            require(
-                len(times) == 2 and times[1] >= settle.timestamp(),
-                f"{channel_id} expected one recovery after {settle}, got {times}",
-            )
+        check_maintenance_recovery(p, settle, deadline)
     quiet(p)
     p.browser("released")
     for t in ("first-live", "second-live", "held-ongoing"):

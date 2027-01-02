@@ -63,7 +63,7 @@ Recovery rendering, link validation and routing inputs share a single snapshot
 of the Pulse base; a concurrent settings update only applies to a later send.
 
 `telegram_literal_text_test.go` exercises the built-in renderer, single/grouped
-firing and recovery sends, enhanced sends and the Test button through real local
+firing and recovery sends and the Test button through real local
 HTTP. Its persistent-queue control retains the reported four-alert batch across
 settlement/reopen and checks one attempt and one audit. An independent HTML-subset
 parser verifies literal content and link decoding; it is not the Telegram service.
@@ -112,7 +112,7 @@ untouched.
 
 Discord rejects a whole message with HTTP 400 when one embed breaks a limit,
 and the queue settles that as a terminal `rejected` failure that retries cannot
-fix. Before sending, every Discord body (live, grouped, resolved, enhanced and
+fix. Before sending, every Discord body (live, grouped, resolved and
 Test, built-in or custom template) passes through `renderWebhookPayloadJSON`,
 which applies `fitDiscordPayload`. That function:
 
@@ -165,7 +165,7 @@ retries cannot fix.
   firing alerts and omitting configured devices on resolved alerts), omit the
   empty `• Node:` bullet for node-less system alerts, and pass optional
   `CustomFields.retry` and `CustomFields.expire` on firing alerts.
-- Before sending, every Pushover body (live, grouped, resolved, enhanced and
+- Before sending, every Pushover body (live, grouped, resolved and
   Test, built-in or custom template) passes through `renderWebhookPayloadJSON`,
   which applies `fitPushoverPayload`. That function omits blank `device`
   values, converts RFC3339 or numeric-string `timestamp` values to Unix
@@ -214,7 +214,7 @@ fix.
 - The built-in PagerDuty firing template falls back from `Node` to
   `ResourceName` to `"pulse-monitoring"` for `payload.source`, and emits
   `client_url` and `links` only when `AlertURL` is non-empty.
-- Before sending, every Slack body (live, grouped, resolved, enhanced and Test,
+- Before sending, every Slack body (live, grouped, resolved and Test,
   built-in or custom template) passes through `renderWebhookPayloadJSON`, which
   applies `fitSlackPayload`. It bounds top-level `text` (40,000), caps `blocks`
   and `attachments[].blocks` at 50, truncates text objects without splitting
@@ -256,7 +256,7 @@ alert. A server without an attachment cache answers HTTP 400, which the queue
 settles as a terminal `rejected` failure. ntfy is the recommended phone route,
 so a large grouped batch must still arrive as a readable alert.
 
-- Every templated ntfy body (live, grouped, enhanced and Test, built-in or
+- Every templated ntfy body (live, grouped and Test, built-in or
   custom template) passes through `renderWebhookPayloadJSON`, which applies
   `fitNtfyBody`. A body that is already valid UTF-8 within 4,096 bytes is
   returned byte for byte unchanged. Otherwise invalid sequences are replaced
@@ -399,8 +399,7 @@ an exhausted same-origin chain cannot expose its final foreign Location or
 change that refusal into an unknown/retryable error. A fixed configuration failure advises the operator to configure
 the final destination URL, without copying the receiver-controlled Location.
 
-That typed failure stops both enhanced transport retries and the queue's retry
-budget. It remains an undelivered dead letter and audit, never a successful
+That typed failure stops the queue's retries. It remains an undelivered dead letter and audit, never a successful
 firing/recovery receipt; admitted private configuration is not rewritten.
 Apprise retains the same safe guidance and existing opaque diagnostic policy.
 
@@ -409,7 +408,7 @@ redirect statuses, foreign ports/hostname aliases, authenticated HTTPS downgrade
 with and without the existing TLS override, every sender path and the real
 queue's firing/recovery dead-letter, audit and receipt lifecycle. Same-origin
 controls verify unchanged methods, payloads, credentials and signatures. Capped
-chains exercise direct, enhanced-retry and HTTP Apprise paths; the unchanged
+chains exercise direct, Test and HTTP Apprise paths; the unchanged
 same-origin redirect-count controls remain.
 `notification_redirect_origin_test.go` covers origin equivalence and separation.
 Existing redirect-chain controls now exercise paths on one receiver, not three
@@ -418,7 +417,7 @@ destination acceptance, evidence of prior exposure or resolution of a report.
 
 ### Webhook diagnostics withhold receiver-controlled text
 
-Ordinary and enhanced firing/recovery senders, including ntfy's plain-text
+Firing and recovery senders, including ntfy's plain-text
 recovery path, drain at most the existing 1 MiB response cap without retaining
 body bytes. Logs, delivery errors/history and the existing Test response carry
 structured status, bounded byte counts and incomplete/limit-reached facts, not
@@ -430,20 +429,21 @@ still report their parsed bounded duration. Reaching the read cap does not
 claim the body exceeded it.
 
 HTTP status still owns rejection classification and retry decisions, Retry-After
-and actual attempt/final-status accounting survive, and incomplete 2xx replies
-remain failures. Body-read errors retain their original cause for errors.Is/As
-and classification, without formatting its possibly private prose. Requests,
+and actual attempt/final-status accounting survive. Incomplete 2xx replies
+remain failures unless the configured service has confirmed the post as
+described under interrupted HTTP response bodies. A failed read retains
+its cause for errors.Is/As and classification without exposing private
+prose. Requests,
 credentials, payload/occurrence identity, TLS/SSRF, destination scope, queue
 policy/persistence and existing operator retry authority are unchanged. Existing
 historical diagnostics are not rewritten or claimed to be scrubbed.
 
-`webhook_response_confidentiality_test.go` exercises the real ordinary/enhanced/
-ntfy/retry senders with in-memory HTTP responses: echoed credentials/alert text,
+`webhook_response_confidentiality_test.go` exercises the real live, ntfy
+and Test senders with in-memory HTTP responses: echoed credentials/alert text,
 successful/rejected responses, error-prose disclosure, final delivery history,
 unchanged requests and response closure. `webhook_response_metadata_test.go`
 checks empty/incomplete/at-cap/over-cap bodies and the Test summary.
-`webhook_response_retry_hint_test.go` preserves actual retry/fallback behaviour
-without disclosing invalid hint text. Existing
+`webhook_response_retry_hint_test.go` checks which retry hints are accepted. Existing
 Test/Gotify and ntfy HTTP-error controls retain status and request expectations
 with the new withheld response. These are synthetic source controls, not native
 provider acceptance or a cause/fix claim for reported notification failures.
@@ -491,6 +491,26 @@ delivered one has its receipt closed, and an alert that is active again by then
 keeps its message. `SendResolvedAlert` waits only for the destination that is
 still being sent the firing, because the receipt that decides whether a recovery
 is owed does not exist earlier.
+
+Check for a recovery already queued or sending before admitting another
+clear for the same destination generation, alert ID and start time. A
+scheduled retry owns the next attempt. Reserve direct sends before
+returning from admission. Never hold admission open over a network call.
+
+On restart, a waiting group may overlap an earlier accepted recovery.
+Check the latest successful event for each member. Keep a newer firing,
+even one sent directly, and keep other occurrences in the group.
+See `TestRecoveryRepeatedWhileWaitingForReply` and
+`TestRecoveryAcceptedBeforeAnotherGroupIsClaimed`. Keep receipt eligibility
+separate from admission. Verify upgraded addresses and mixed groups with
+`TestEmailReceiptUpgradesWithoutChangingEarlierDelivery` and
+`TestRepeatedRecoveryInTheSameBatchKeepsItsNeighbors`.
+
+When two resolutions are already waiting, prefer the one admitted later.
+Use the delivery destination and generation for both checks. The stored
+settings can omit a default such as the minimum severity, and the wall
+clock can move backwards. See `TestPendingRecoveryKeepsNewestResolutionAcrossDefaults`
+and `TestNotificationReopenCannotCancelANewerResolution`.
 
 Proof: `internal/notifications/delivery_flights_test.go` and
 `TestCancelByAlertIdentifiersDoesNotWaitForInFlightDelivery`.
@@ -602,8 +622,9 @@ The ntfy plain-text recovery path, like the shared firing sender, retains the
 HTTP rejection class when reading the diagnostic response body fails. It
 preserves the wrapped read error, existing retry budgets and bounded body read;
 401/403/422 remain permanent failures, while transient HTTP verdicts remain
-retryable. Incomplete 2xx responses retain the existing failure behaviour.
-Historical audit rows are not rewritten and operator retry stays explicit.
+retryable. An interrupted HTTP 200 needs a complete ntfy message receipt
+to count as a send. Historical audit rows are not rewritten and operator
+retry stays explicit.
 
 ntfy recovery checks its rendered URL, not the saved template, with the shared
 webhook URL validation, then builds the request through the same validated
@@ -792,6 +813,11 @@ persistent recovery groups retain their original deadline across a policy edit.
 Grouped provider payloads must retain
 every alert, while live ntfy firing deliveries and webhook tests share the same
 severity-derived title, priority, and tags.
+For a single ntfy firing the title carries the severity. Both direct and
+test sends prepare that header with the same helper as queued delivery.
+`TestPrepareEnhancedWebhookExecution_NtfyRendersBuiltinPresetTemplate` checks
+the request at a local receiver. `TestGetWebhookTemplates_PayloadTemplatesHaveRequiredFields`
+checks the rendered level, resource, type and a distinct host across presets.
 Email rendering treats `patrol_finding` as a finding rather than a numeric
 threshold alert. Single and grouped HTML/text bodies show the finding message
 and optional category, omit meaningless zero-value metrics, preserve mixed
@@ -848,9 +874,11 @@ or displayed a notification.
    not be mistaken for successful delivery. The same holds when a message could
    not be queued, for example on a full disk: alerts then go out directly, and
    the verdict stays `unavailable` with `notification_storage_unsettled` until
-   `canSave` proves a write. `unsaved_receipts.go` keeps the receipts of those
-   direct sends in memory, uses them to admit their recoveries, and stores them
-   once writes work. A Pulse restart before that loses them.
+   `canSave` proves a general write and saving the outstanding direct
+   receipts succeeds. A failed receipt must not block the other writes.
+   `unsaved_receipts.go` keeps those receipts in memory. An accepted recovery
+   consumes its receipt even if the queue handled only the recovery. Otherwise
+   Pulse stores the receipt once writes work. An earlier restart loses it.
    `internal/api/alerting/notifications.go`
    delegates to this rule rather than reimplementing it, and `monitoring`
    consumes it to raise the notification-delivery system alert. The queue also
@@ -914,7 +942,7 @@ opaque alias when their destination ID is derived from configuration.
    keeps only the scheme, host and a known provider's own path. An address
    that cannot be parsed is described, never quoted. This covers
    logs and returned errors alike, including the rate-limit drop paths in
-   `checkWebhookRateLimit` and the enhanced sender, which are the sites
+   `checkWebhookRateLimit`, which are the sites
    most likely to fire repeatedly for a misconfigured destination.
    Redaction is proven by capturing log output rather than by reading the
    call sites, because a missed site is invisible to a source scan.
@@ -937,9 +965,16 @@ An independent webhook checks progress while another destination is slow
 or refusing a message. The long outage uses elapsed time and checks both
 an open incident and one that clears before delivery.
 
+The `actions` case tests a saved webhook during a delivery failure.
+Check one warning and one all-clear per destination after Retry and again
+after Dismiss. Both warnings use the same ID. Pair each all-clear with its
+warning by start time in the saved webhook's requests. Matching totals in
+the queue and at the receiver alone cannot detect a missing recovery.
+
 The receiver browser checks compare each current failure with its action.
-Require a visible first check and allow the same check on consecutive rows
-inside the row's own details. Exercise the destination select, combined
+Require one visible instruction for each distinct next step in the filtered
+list. Keep repeats in each row's details even across successful recoveries.
+Exercise the destination select, combined
 filters, queue details, original settings warning and expanded system alert.
 Open the matching Overview row by keyboard. Compare its visible reason and
 deadline with the server diagnosis for quiet hours and flapping. Check
@@ -972,8 +1007,15 @@ Keep the receiver's copy count independent of the queue's success count.
 `close-before-accept` needs a retry to arrive. In `lost-ack` the receiver
 acted before the same disconnect. An incomplete reply or a process exit
 before durable acknowledgement can also leave the first copy invisible
-to Pulse. The full run reports a failure for every extra copy, including
-these cases. An audit entry alone cannot prove exactly-once delivery.
+to Pulse. In `truncated`, require one request and one first-attempt
+success for each of the five services that returned a complete receipt.
+Only the three unconfirmed posts should appear under Failures & retries.
+The full run reports a failure for every extra copy, including those
+three. An audit entry alone cannot prove exactly-once delivery.
+In `kill` and `kill-accepted`, confirm the successful retry still shows
+two attempts in Recent delivery activity. Filter to a single destination
+and reload. The control and recovery must show no retry count. Compare
+the results to `graceful`, where the receiver confirms the first send.
 
 ## Current State
 
@@ -1087,15 +1129,24 @@ applies the current rule and holds again what is still quiet. Only rows with the
 
 The alert owner can hold a row as well (`SetAlertHoldProvider`). A firing waits
 while its alert is acknowledged or snoozed, and a recovery that a maintenance
-window caused waits for that window. The queue asks before it takes any lock and
-asks again every minute. If the alert clears first, the firing is cancelled as
-usual. Turning recovery messages off cancels recoveries that still wait.
+window caused waits for that window. The queue asks before it takes any lock.
+It asks again in a minute or at the end of the hold, whichever comes first.
+The same rule applies while confirming a recovery. The delivery worker checks
+every hold again before sending. If the alert clears first, the firing is
+cancelled as usual. Turning recovery messages off cancels waiting recoveries.
 The five minutes to confirm a maintenance recovery start at the first
 eligible check after maintenance. Time while the alert is open, the resource
 is offline or an operator policy still applies cannot count towards that
 wait. All destinations for the same occurrence share the clock.
 A firing from quiet hours also waits after a start until a check sees the problem
 again, for at most five minutes. The problem may have ended while Pulse was off.
+The queue checks for a confirmed reading or a change to a snooze or
+acknowledgement on its ordinary five-second tick. Resume never overrides
+quiet hours. See `TestQuietHoursResumeRechecksSchedule`.
+Only the rows still waiting on the same deadline can become due. The worker
+applies the current schedule and all other holds again. A second restart
+rechecks untried quiet firings after the schedule and hold providers load.
+See `notification_hold_test.go` and `quiet_hours_queue_test.go`.
 
 A firing takes the destination's receipt generation at its first attempt. A
 destination that was switched off and on while the firing waited has a new one,
@@ -1213,66 +1264,32 @@ boundary, not a full notification-suite result, installed monitor recovery,
 provider acceptance, reporter confirmation or release qualification. The existing
 singleton delivery test explicitly disables grouping.
 
-### Webhook retry delay conversion
+### Webhook retries belong to the queue
 
-`parseRetryAfterBackoff` bounds parsed integer seconds before multiplying by
-`time.Second`, so large provider values cannot overflow into an immediate
-retry. Signed 64-bit integer parsing makes this independent of native integer
-width. Positive parsed seconds above the existing `WebhookMaxBackoff` cap
-return that cap (30 seconds); non-positive parsed values retain the existing
-immediate fallback. HTTP-date parsing and invalid-value fallback are unchanged;
-integers outside signed 64-bit range remain invalid. Negative-value acceptance
-is compatibility behaviour, not the non-negative delay-seconds grammar of
-[RFC 9110 section 10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3).
+One queue attempt makes one webhook request. The queue owns the retry count and
+the wait. A 429 or 503 hint is capped at 15 minutes, and a zero, negative, past
+or unreadable hint leaves the normal backoff in place.
+`TestReadWebhookResponsePropagatesRetryAfterAndDiscordResetHeader` pins the
+parser, including a value large enough to overflow.
 
-`TestParseRetryAfterBackoff` in
-`internal/notifications/webhook_enhanced_test.go` pins both large positive and
-negative overflow cases alongside ordinary seconds, dates, whitespace and
-invalid inputs. This is pure parser proof: it does not establish elapsed HTTP
-retry timing, queue persistence, provider acceptance or recipient receipt.
+Pushover's Messages API requires at least five seconds between attempts
+for the same message after a lost reply, failed connection or server error.
+Keep this minimum on the queue row when claiming an attempt so an abrupt
+restart cannot cause an immediate repeat. Longer backoffs and retry hints still apply. New alerts
+do not inherit a previous message's delay. The rate limit for the whole
+destination remains separate. See the Pushover interval cases in
+`rate_limit_pacing_test.go` and the receiver's recorded request times.
 
-For HTTP 429 and 503 transport retries, a valid `Retry-After` overrides only the wait
-following that response. It must not replace the independent exponential
-backoff schedule. In particular, a zero-delay response cannot cause later
-headerless 429 or 503 failures to exhaust their remaining retries immediately.
-The schedule continues doubling up to `WebhookMaxBackoff`; retry budgets,
-classification, parsing and the existing header-delay cap remain unchanged.
-503 recovery hints use the same bounded parser as 429 rate-limit hints, as
-described by RFC 9110 section 10.2.3. Invalid or absent hints retain exponential
-backoff; other status codes do not gain header-based delay handling.
+### Webhook history holds every live attempt (1 January 2027)
 
-`TestSendWebhookWithRetry_ServiceUnavailableRetryAfter` in
-`internal/notifications/webhook_enhanced_test.go` verifies that a 503 carrying
-`Retry-After: 2` delays the next HTTP request by at least two seconds, rather
-than the initial one-second backoff, and that a malformed hint retains that
-initial backoff. It uses an owned loopback destination, not a live provider.
-
-`TestSendWebhookWithRetry_ZeroRetryAfterPreservesLaterBackoff` in
-`internal/notifications/webhook_enhanced_test.go` sends a zero-delay 429 or 503,
-then a headerless 429 or 503, then success through a local HTTP fixture. It
-verifies three requests and the two-second exponential wait before the final
-request. This is transport timing proof, not durable queue retry, installed
-provider acceptance or recipient receipt.
-
-### Webhook transport retry exhaustion
-
-The enhanced retry sender makes one initial HTTP attempt plus `RetryCount`
-retries; non-positive counts select `WebhookDefaultRetries`. Repeated valid
-zero-delay 429 hints do not reset that budget. When all attempts fail, the
-sender returns the total attempt count and records one failed webhook history
-entry with the final status and the number of retries, not one entry per HTTP
-attempt. Every attempt retains the event ID and payload. A queue delivery that
-uses this sender has a transport ceiling of effective retry count plus one;
-layering up to `MaxAttempts` queue deliveries multiplies that ceiling, but does
-not guarantee destination receipt. Permanent errors may stop retries earlier.
-
-`TestSendWebhookWithRetry_RateLimitExhaustion` in
-`internal/notifications/webhook_enhanced_test.go` verifies configured counts
-1 and 2 and default selection for 0 and -1 against an owned HTTP fixture that
-always returns 429 with `Retry-After: 0`. It checks request identity and body,
-attempt exhaustion, and the single failed history record's status, retry
-count, payload size and error text. This is transport-budget and local history
-proof only, not queue persistence, provider receipt or installed qualification.
+`sendWebhookRequest` carries every live webhook, including ntfy's plain-text
+recovery, and adds one `WebhookDelivery` per attempt. An entry has the HTTP
+status when there was a reply, the error, the payload size and how many
+attempts came before it. An address refused at send time is an attempt. Waiting
+for a send slot and pressing Test are not. The newest 100 are kept in memory,
+so a restart empties the list. Before this, only a sender that nothing called
+wrote to it, and the API always returned an empty list.
+Proof: `internal/notifications/webhook_history_test.go`.
 
 Notification-management HTTP production and its unit/contract proof now live
 together under `internal/api/alerting/`. Router-level scope and integration
@@ -1334,6 +1351,10 @@ well as the transport send itself. A test or ad hoc send whose SMTP host, port,
 username, password, TLS, STARTTLS, or provider differs from the shared manager
 must build an isolated delivery manager and leave the production manager
 untouched, so unsaved relay-mode tests cannot inherit stale saved SMTP auth.
+Check this in the forms with a local mail relay and Apprise server. Change
+the destination, check that the saved value hint disappears and restore
+the address. Each requested test should reach only its original receiver
+with the saved login or key. A blocked test must send nothing.
 When the transport identity matches, the shared manager may still update
 From/To and rate-limit presentation state so grouped and resolved sends keep
 their persistent limiter continuity.
@@ -1349,7 +1370,7 @@ Saved-webhook test actions, generic webhook test actions, and ad hoc webhook
 test actions must also share the same enhanced webhook test executor so
 service-template ownership, header normalization, and validation cannot drift
 by entry point.
-Enhanced webhook test/live delivery must follow that same ownership model:
+Webhook tests must follow that same ownership model:
 `webhook_enhanced.go` may expose a richer config shape, but it must bridge back
 into the canonical webhook render and transport path instead of maintaining a
 parallel URL-rendering, enrichment, Telegram URL sanitization, or single-send
@@ -1409,22 +1430,9 @@ connect consume the request deadline. Resolver family preference and order
 within each family survive, while alternate families and later same-family
 addresses get connection budget. DNS lookups retain cancellation and their
 five-second ceiling for admission, redirects and the transport itself.
-That same ownership includes webhook retry classification. The canonical
-retry gate in `webhook_enhanced.go` must parse provider failures from both
-`status 429`-style and `HTTP 429`-style error strings before it decides
-whether to retry, so a non-retryable `HTTP 400` result cannot be retried just
-because the transport changed its error wording. Explicit HTTP status also
-wins over network-like diagnostic text in the response body: a terminal 403
-mentioning "authentication timeout" must stop transport retries, retain the
-403 in delivery history, and record zero retries when rejected on the first
-attempt. The existing transient HTTP exceptions and retryable fallback for
-network or unclassified failures remain unchanged.
-`TestIsRetryableWebhookError_StatusOverridesBody` and
-`TestWebhookRetryRejectsForbiddenTimeoutBody` in
-`internal/notifications/webhook_retry_test.go` pin this precedence with a
-status/body matrix and a queue-free loopback receiver that checks request
-count and delivery history. These are synthetic transport proofs, not installed
-recipient receipts or a change to persistent-queue retry policy.
+That same ownership includes webhook retry classification. An HTTP status
+decides the failure class before any wording does, so a 403 mentioning
+"authentication timeout" is never retried.
 That same notification transport boundary also owns outbound Apprise HTTP URL
 normalization. Server URLs must be validated as absolute HTTP(S) endpoints
 without userinfo before request construction, and the `/notify` plus optional
@@ -1439,10 +1447,57 @@ That same delivery boundary also owns SMTP mailbox normalization. `From`,
 recipient, and `Reply-To` inputs must be parsed as canonical mailboxes before
 headers or SMTP envelope commands are constructed, so notification delivery
 cannot treat raw config strings as header fragments or `RCPT TO` input.
+Compare the parsed recipient addresses using the case rule for saved
+mail settings. Keep the first name and order in both the SMTP envelope
+and the To header. Distinct addresses with the same display name stay
+separate. See `TestEmailRecipientIdentityUsesTheParsedAddress` and
+`TestEmailRefusalListsEachMailboxOnce`.
 When the server permanently refuses some recipients, the message still goes to
 the ones it accepted. An alert or recovery then settles as delivered and the
 refusal is logged, while a Test send reports the refused address. A temporary
 refusal ends the attempt before `DATA`, so its retry cannot duplicate mail.
+Keep the typed `EmailRecipientsRefusedError` through dispatch. Persist
+the rejection on the successful audit without response text or addresses.
+This is still one accepted send for receipts, retries and queue totals.
+An earlier attempt is retried, never marked fully sent by a partial one.
+The mail tests cover both address orders, acknowledgement write failure,
+restart and the resulting rehearsal recovery.
+
+Some mail servers refuse a recipient and immediately disconnect. If
+the next recipient command or the request to start the message finds
+the connection closed, no message body has gone out. Keep the remaining
+mailboxes with the scheduled retry, including those offered before the
+refusal. The next attempt opens one connection. Preserve partial delivery
+when it succeeds. Never treat a lost reply after the body this way.
+Manual tests still stop at the first refusal.
+See `TestEmailRefusalDisconnectKeepsRemainingRecipientsAcrossRestart`
+and `TestEmailRefusalDisconnectAfterBodyRemainsUnconfirmed`.
+
+Retain which mailboxes accepted each firing or reminder. Apply their
+union to both the recovery envelope and its To header. Never group
+recoveries with different accepted recipients. The destination key and
+admitted configuration still describe the whole saved list.
+See `TestEmailReceiptCombinesRemindersWithinOneOccurrence` and
+`TestEmailReceiptKeepsGroupedRecoveriesSeparateAfterRestart`.
+Attach the rejected step when a permanent SMTP refusal ends the send.
+MAIL, RCPT and DATA mean sender, recipient and message respectively.
+Only a refusal after the terminating dot warrants splitting a group.
+Check `TestGetDeliveryLogKeepsTheEmailRefusalAfterRestart` including
+conflicting response text, authentication and transient failures.
+
+Retire a direct firing's unsaved receipt when its recovery is accepted,
+including a recovery sent from the queue. Match the incident, destination
+and admitted generation. Failed sends must leave the firing eligible.
+See `TestEmailReceiptClosesOnceAfterDirectDelivery` and
+`TestDirectRecoveryLeavesOtherReceiptsAlone`. Check independent writes in
+`TestDirectRecoveryPersistsOtherReceiptsWhenOneWriteFails`.
+
+The reverse is possible too. A direct recovery can reach the destination
+while the store refuses to delete an earlier firing receipt. Stop using
+that receipt immediately. Retry the local removal when writes resume,
+without sending the recovery again. Keep newer firings. See
+`TestDirectRecoveryRemembersAcceptanceUntilWritesResume` and
+`TestDirectRecoveryPreservesLaterSuccessOnStorageRepair`.
 That same SMTP boundary also owns MIME-safe body construction. Text and HTML
 payloads must be emitted through canonical multipart writers with encoded body
 parts instead of being concatenated directly into handcrafted message bodies.
@@ -1450,13 +1505,21 @@ That same SMTP boundary also owns email threading identity. An email that
 covers exactly one alert occurrence must carry In-Reply-To and References
 headers set to a deterministic incident thread ID derived from the alert ID
 plus firing start time, so mail clients thread the firing, re-notification,
-and resolved messages of one incident together. The per-send Message-ID must
-stay unique: re-notified incidents emit multiple emails, and providers that
-de-duplicate on Message-ID would silently drop repeats, so incident identity
-may ride only in the threading headers. Grouped emails covering multiple
-alerts must not carry a group-level thread identity, because firing and
-resolved batches are not guaranteed to contain the same alert set and a
-group-level reference would attach messages to the wrong thread.
+and resolved messages of one incident together. Each of those messages
+needs its own Message-ID, separate from the incident thread. Retransmitting
+one queued email after a lost reply or restart must preserve its Message-ID.
+Use the queue identity, event and current group members, including occurrence
+and severity. A changed group must not lose a message to duplicate filtering.
+Direct sends, tests and reports keep independent IDs.
+
+A receiving system can use the ID to recognise another copy. Never count
+a repeated ID as proof of delivery or suppress an unconfirmed retry on
+that basis. `TestQueuedEmailMessageIDFollowsTheDeliveryAcrossAttempts`
+and the disconnect and restart receiver cases check both sides of this rule.
+
+Do not assign one thread to a grouped email. A recovery can cover a
+different set of alerts, so a shared reference could attach messages to
+the wrong thread.
 Scheduled report delivery uses that same enhanced email boundary. Report
 attachments must be emitted as MIME attachment parts by
 `internal/notifications/email_enhanced.go`. The scheduler owns report-size
@@ -1630,6 +1693,12 @@ matching retained provider snapshot to recover the original identity before
 applying the usual diagnostic alias. An unavailable or unreadable snapshot
 leaves the identity blank. Current settings never fill it in.
 
+Delivery activity and rehearsals use the queue's attempt count. They keep
+the provider cause without repeating the queue ID and operation in the
+diagnostic. The mail client cannot supply the total because each queued
+attempt makes at most one SMTP transaction. Direct sends still report
+their own attempts. Earlier audit rows retain their original text.
+
 The log preserves each failed attempt even after a later success. Its optional
 `followUp` uses the same notification ID and a later audit sequence number.
 It says `sent` only for a successful send with the same alert identifiers.
@@ -1638,10 +1707,20 @@ or a pending retry of a terminal failure can take effect without another
 send, so reads also report `cancelled` and `requeued` from queue state.
 Neither timestamps nor attempt counts can order a manual retry reliably.
 This projection does not affect classification, retry eligibility or counts.
+Only a sent follow-up to an unconfirmed attempt or an interrupted reply
+warrants a possible duplicate label. An attempt count alone cannot tell
+whether the receiver accepted a second copy. Check the history before
+and after a retry with the local mail and HTTP receivers.
 The Failures & retries filter uses this disposition to put current failures
 ahead of past attempts. All retains the timeline. The receiver test checks
 both views after a user dismisses the failed delivery warning while Pulse
 is still retrying the original notification.
+
+For a group, keep the first name and the number of additional alerts on
+one line. The name can shorten visually. Expanding the group shows every
+full name, including the first. Single alerts have no disclosure and keep
+their full label. The long-message receiver case checks the count and
+the space the summary takes at all four viewport sizes.
 
 `GET /api/notifications/delivery-log`
 (settings-read scope) serves the log as local operator evidence: webhook
@@ -1656,6 +1735,13 @@ operator evidence view requests that bounded maximum. This per-attempt surface i
 deliberately distinct from the content-free telemetry aggregate above, which
 remains identity-free. Test sends bypass the queue and must not appear in the
 delivery log, and the destinations UI says so where the log renders.
+For connectivity failures the audit writer also keeps a fixed connection
+issue when the sender's error identifies it. Preserve DNS errors ahead
+of timeouts or refusals from the resolver. A closed connection cannot
+prove delivery. Keep the original class, outcome, retry policy and
+telemetry. Read older attempts with no issue and never infer one from
+their text. See `TestGetDeliveryLogKeepsTheConnectionIssueAfterRestart`
+and `TestGetDeliveryLogUpgradesWithoutGuessingAtOldErrors`.
 The frontend client normalizes the `entries` collection through the shared API
 collection helper before validating each record, so a malformed collection or
 row cannot bypass the canonical client boundary or create a module-local
@@ -1690,6 +1776,17 @@ and answered "message text is empty" (#2540). A custom template means the
 user owns the body, so stored headers stand. Generic webhooks have no
 built-in body and keep their stored headers. ntfy recoveries build their own
 plain-text request and are outside this rule.
+
+Queued ntfy alerts and recoveries use the queued message key as
+`X-Sequence-ID` unless the user supplied a sequence header or query
+parameter. Check the rendered URL. A sequence in the path takes
+precedence at ntfy. Direct sends and Test have no queue key.
+A retransmission keeps the sequence across restarts so a client can
+update the same notification. Never reuse it for a different message,
+rewrite the saved settings or count it as a delivery receipt.
+`ntfy_transition_test.go` and `ntfy_outage_test.go` check distinct
+messages and a signed recovery retried after restart.
+
 `internal/notifications/webhook_template_headers_test.go` drives a real
 queued Telegram alert with damaged stored Content-Type values, and compares
 Test, grouped and resolved requests for every built-in service.
@@ -1703,6 +1800,11 @@ per key before normalization, so the `***REDACTED***` mask is never stored or
 sent (see the api-contracts webhook clause).
 `TestGenericWebhookBlankStoredHeaderKeepsDefaultContentType` pins the
 delivery side.
+
+The editor shows the format and offers Add header before displaying
+examples. Verify a draft and a saved webhook against a local receiver.
+After clearing the template, custom field and extra header, check the
+default JSON again after reload.
 
 ### Occurrence-bound delivery receipts
 
@@ -1917,7 +2019,7 @@ text without turning their acceptance into a retry. The local HTTP controls
 in `apprise_could_not_send_test.go` exercise both outcomes.
 
 Payload template parse, execution and JSON-validation failures are declared
-configuration failures at the renderer. Ordinary and enhanced delivery,
+configuration failures at the renderer. Live and Test delivery,
 including plain-text ntfy, share that renderer; ntfy retains plain-text payloads
 without JSON validation. Malformed retained email, webhook and Apprise config,
 and unsupported retained notification types, are also configuration failures.
@@ -1930,8 +2032,7 @@ unchanged. This does not rewrite historical audit classes or private jobs.
 
 `NotificationFailureClass.Retryable` is the single owner of that split. Neither
 the queue nor any destination type may keep its own list. This generalises to
-every destination the decision webhook delivery already made for HTTP 4xx in
-`isRetryableWebhookError`.
+every destination the decision webhook delivery already made for HTTP 4xx.
 
 For a queued firing or recovery the queue owns the retry schedule. Each
 attempt makes at most one SMTP transaction. A temporary refusal releases the
@@ -1940,6 +2041,13 @@ This uses the job's private envelope and leaves the shared rate window and
 direct sends intact. `TestQueuedSMTPAttemptsMatchDeliveryLog` checks both
 events against a real SMTP server that accepts each second attempt, then
 checks a direct send on the same manager.
+
+For a manual email test, the user decides when to try again. Return the
+first SMTP result, including a temporary refusal or a refused recipient.
+Use the same sender and private envelope for saved and edited settings.
+Do not change the shared rate window, queue schedule or report retries.
+`TestManualEmailReturnsFirstSMTPVerdict` exercises each path against a
+local server that refuses the first attempt and accepts the next.
 
 The SMTP transport's inner retry loop must apply that same classifier after
 an unsuccessful send, before sleeping or attempting another connection.
@@ -2150,38 +2258,67 @@ acceptance obligations remain separate from constructor restoration coverage.
 
 ### Interrupted HTTP response bodies retain the delivery verdict
 
+For Discord alerts, recoveries and tests, request confirmation on native
+webhook POSTs to `discord.com` and `discordapp.com`. The default Discord
+response can hide an unsaved message. Set `wait=true` on the outgoing URL
+only when the user left it unspecified. Preserve thread parameters, the
+stored destination and explicit choices. Generic hooks, relays and other
+operations keep their original URLs. See `TestDiscordWebhookReportsUnsavedPost`
+and `TestDiscordWebhookConfirmationScope`.
+
 Webhooks and HTTP Apprise share the bounded `readWebhookResponse` verdict.
 When response headers establish a non-2xx status, a subsequent body
 read failure retains that HTTP status in the error and its authoritative
 notification failure class. Terminal rejections must not become connectivity
 retries merely because the diagnostic body is truncated. Response headers,
-including Retry-After, and the underlying read error remain available; partial
-body text is not added to the error. A 2xx response whose bounded body read
-fails remains a failure, not proof of recipient receipt. HTTP Apprise firing,
-recovery and Test must not suppress that error or mark the queued attempt sent.
-Only a successful bounded response verdict can create or consume a delivery
-receipt. Reaching the cap retains the reader's existing limit semantics. The
-response-byte cap, payloads, TLS/SSRF policy and retry budgets remain.
+including Retry-After, and the read error remain available without the
+body text. A failed 2xx body read normally leaves delivery unconfirmed.
+An interrupted Apprise response without a complete receipt must keep
+that failure for firing, recovery and Test.
+
+An HTTP 200 can contain a complete application receipt even when the
+connection ends before Content-Length. Accept only an unexpected EOF
+on an uncompressed response when all bytes read fit in the verdict
+buffer. Discord, Telegram, ntfy and Gotify can return the posted message.
+Allow up to 64 KiB for those receipts, including JSON escapes. Keep the
+4 KiB bound for short acknowledgements and Telegram rate limit replies.
+Never infer success from a prefix. `TestWebhookLongMessageReceipt` checks
+both intact and incomplete objects beyond the original limit.
+
+Require the configured service's success reply. Slack returns
+`ok`. Pushover returns status 1. Telegram requires `ok` and a positive
+message ID in the result. ntfy returns a message event and ID. Gotify
+returns a positive ID. [Discord](https://docs.discord.com/developers/resources/webhook#execute-webhook)
+can return the posted message with a message ID, channel ID and the
+matching webhook and author IDs. The [Apprise notify response](https://github.com/caronc/apprise-api/blob/d946c99b9f19b7bef3ed4bd35fa22a1f8baa5eda/apprise_api/api/views.py#L826-L844)
+has an explicit null error and an array of log entries. A log message
+alone cannot confirm a post.
+Reject partial or conflicting JSON, error replies and an empty HTTP 200.
+Keep the incomplete read flag and byte count without retaining the reply.
+A confirmed post is not proof that the user saw it.
+
+`TestWebhookSendKeepsCompleteServiceReceipt` checks actual HTTP calls
+and history. `TestWebhookShortResponseNeedsACompleteServiceReceipt`
+and `TestWebhookReceiptKeepsStatusAndReadMetadata` cover invalid bodies,
+rejections, retries, confidentiality and the read limit. Reaching the
+response cap retains the existing limit semantics. The payload, TLS
+policy, network restrictions and retry budgets remain unchanged.
 
 Transport-only `TestWebhookTruncatedResponseClassification` covers 200, 401,
-403, 422, 429 and 503 with interrupted bodies. `TestWebhookRetryTruncatedResponse`
-proves a truncated 403 stops after one attempt with terminal history, while a
-truncated 503 can retry to 204 with its event identity intact. No queue or
-storage workers are started by these tests; this is not installed delivery
+403, 422, 429 and 503 with interrupted bodies. No queue or
+storage workers are started by this test; it is not installed delivery
 acceptance or a change to retry budgets.
 
-### HTTP retry classification agrees across delivery layers
+### Temporary HTTP refusals are retried
 
 HTTP 421 retains a connectivity class; 423 and 425 retain a server-error class
-for temporary receiver conditions. These are already retryable exceptions in
-the webhook transport, and must not become terminal rejections when a wrapped
-transport error reaches the queue. Authentication, configuration and other
+for temporary receiver conditions. They must not become terminal rejections
+when a wrapped transport error reaches the queue. Authentication, configuration and other
 permanent HTTP rejections still stop early; attempt limits remain unchanged.
 
-`TestWebhookHTTPRetryPolicyMatchesQueueClassification` exercises every status
+`TestWebhookHTTPRetryPolicy` exercises every status
 400–599 through a synthetic HTTP transport with misleading diagnostic text,
-wraps its returned error and checks both transport retry policy and the shared
-class predicate used by the queue. `TestClassFromHTTPStatus` pins the reason
+wraps its returned error and checks the class predicate used by the queue. `TestClassFromHTTPStatus` pins the reason
 classes. This proves the classification boundary without starting queue/storage
 workers; it does not establish installed receipt or queue scheduling execution.
 
@@ -2301,8 +2438,26 @@ host alongside it when they differ; absent node identity is `unknown host`,
 never an inferred connection/instance. An empty resource name falls back to its
 resource ID, then `Unknown resource`. Each supplied label/type is bounded to
 48 UTF-8 bytes, with visible truncation; controls/whitespace become spaces.
-Full body identities remain unchanged. Subjects are hints, not globally unique
-resource keys or proof of current host identity.
+Bodies keep full identities. A subject alone cannot uniquely identify
+the resource or establish its current host.
+
+In a built-in human-readable body, show a separate node only for a
+different host. Ordinary webhook recovery text already includes the
+resource and its host. A handover or package message supplies its own
+text and still needs the identity fields. Keep service titles and group
+headings, raw node fields, custom templates and structured payloads
+intact. The Pushover message budget counts the same fields the template
+renders. HTML messages wrap long identifiers. The group reserves space
+for readings, levels and times, even next to an unbroken name. On narrow
+screens the resource spans a full row above them. Link recovery names
+to the same history entries as the plain text. Keep a configured footer
+in both parts of the message. The awkward and grouped receiver checks
+render the delivered HTML for both a firing and its recovery. See `TestNotificationBodyNamesTheMachineOnce`,
+`TestNotificationBodyKeepsSeparateHostAndTemplateData` and
+`TestPushoverDetailLengthMatchesRenderedIdentity`.
+If the whole message is the standard reading, show the metric and
+value once and keep the threshold. A custom explanation still gets its
+separate fields. See `TestNotificationBodyShowsTheStandardReadingOnce`.
 
 Email-only recovery subjects carry the same bounded identity while preserving
 single resolved/moved and batch resolved wording. Occurrence threading,
@@ -2446,6 +2601,11 @@ independently identified receiver. Generic HTTP authentication/routing fields an
 Apprise account keys can select a different tenant, so changing them explicitly
 retires the recipient generation. The registry retains only current identities and UUID generations,
 without a permanent catalogue of every retired configuration.
+Testing a saved webhook applies template headers to the request alone.
+Even an empty header map belongs to its snapshot. A test must leave the
+active recipient and its recovery receipt intact. The regression test
+`TestSavedWebhookTestPreservesRecoveryReceipt` also checks that a real
+routing header change still separates recipients.
 Webhook keys include receiver fingerprints as well as logical ID and endpoint,
 so accounts sharing one relay endpoint remain independent. Legacy ID/endpoint
 keys migrate transactionally to a uniquely identified current receiver. If several
@@ -2733,9 +2893,8 @@ construction/normalization failures, disabled resolved webhooks, Apprise HTTP
 URL/payload setup errors, and local CLI lookup/permission errors (`exec.ErrNotFound`,
 `syscall.EACCES`) — now declare `NotificationFailureConfiguration` authoritatively
 via `FailfWithClass` / `ClassifyNotificationFailureError` rather than falling into
-`NotificationFailureUnknown`. Both `isRetryableWebhookError` and `NotificationQueue`
-dead-letter them on the first attempt instead of wasting transport and queue retry
-budgets, while DNS resolution failures remain `NotificationFailureConnectivity`
+`NotificationFailureUnknown`. `NotificationQueue` dead-letters them on the first
+attempt instead of wasting its retry budget, while DNS resolution failures remain `NotificationFailureConnectivity`
 (retryable) and unconfirmed SMTP DATA acceptance remains `NotificationFailureUnknown`.
 Standard library HTTP/TLS/HTTP2 transport prose (`http: server gave HTTP response
 to HTTPS client`, `http: server closed idle connection`, `http2: client connection
@@ -2800,15 +2959,18 @@ be replayed never lose or replace a message this way.
 `internal/notifications/queue_repeats_test.go` covers these rules.
 
 The queue's own delivery warning is a snapshot of a past delivery problem.
-A fresh success on the same destination retires an exhausted, retryable
-copy of that warning from automatic replay. Otherwise a receiver can get
-hours-old failure counts immediately followed by an all-clear. A warning
-on its own becomes cancelled with the failed attempts still in history.
-In a group, the other members and their links remain. The rule applies
-only to the firing. It leaves recoveries, current retries, other system
-alerts, permanent refusals and other destinations alone. The standing
-alert in Pulse continues to reflect outstanding failures.
-`TestReceiverRecoveryRetiresOnlyItsFailedDeliveryWarning` checks this boundary.
+A fresh delivery to the same saved destination retires a stopped copy of
+that warning, even if the receiver refused it. Otherwise the warning alone
+can keep the incident open and hide the next outage. This runs before the
+replay limits. No refused message is automatically retried.
+
+A warning on its own becomes cancelled with the failed attempts still in
+history. In a group, the other members and their links remain. The rule
+applies only to the firing. It leaves recoveries, current retries, other
+alerts and other destinations alone. The standing alert in Pulse continues
+to reflect outstanding failures. See
+`TestReceiverRecoveryRetiresOnlyItsFailedDeliveryWarning` and
+`TestDeliveryWarningRetiresOutsideReplayLimits`.
 
 Current occurrence, pause and destination checks still apply before sending.
 Direct test sends and queued rehearsal deliveries do not release a recovery
@@ -2831,8 +2993,8 @@ optional structured plain-text fields — `SubjectPrefix` (max 64 runes),
 `NormalizeEmailBranding` inside `normalizeEmailConfig` to strip control
 characters and line breaks, collapse whitespace, and enforce length bounds
 before persistence or rendering. All email send paths in
-`internal/notifications/email_delivery.go` (`sendSingleEmailWithError`,
-`sendGroupedEmail`, `sendResolvedEmail`, and test-email delivery) apply these
+`internal/notifications/email_delivery.go` (`sendAlertEmail` and
+`sendTestEmail`) apply these
 overrides inside the compiled-in template (`EmailTemplateWithBranding`,
 `resolvedEmailSubjectWithBranding`) with HTML escaping; raw HTML and custom
 template files remain intentionally unsupported.
@@ -2964,6 +3126,15 @@ SMTP 4xx/5xx, and HTTP 408/423/4xx/5xx responses without client-side text
 guessing. Verified by `TestWriteTestNotificationError` and
 `TestTestWebhookReturnsAuthoritativeFailureClass` in
 `internal/api/alerting/notifications_test.go`.
+
+The test endpoints and queue use `NotificationFailureClass.ConnectionIssue`
+to distinguish name lookup, refusal, timeout and an interrupted response
+before redaction. A rehearsal reads the same issue from the failed attempt
+even after recovery cancels a pending retry. Never infer a delivery from a
+lost reply. A manual email test that loses the completed-message verdict
+retains the unknown class. Ask the user to check their inbox before
+testing again and leave the original error in the details.
+See `TestRehearsalKeepsTheInterruptedReplyAfterRecovery`.
 
 ### Isolating a rejected message in a group
 
@@ -3099,6 +3270,15 @@ alerts. ntfy leaves out `View in Pulse` when there is no public URL. A PagerDuty
 **Test** with the built-in format sends the resolve for the incident it opened
 in the same request and reports a failure if PagerDuty refuses it. A custom
 template is sent once. Proof: `internal/notifications/group_wording_test.go`.
+
+A **Test** carries the configured mention, as alerts and recoveries do, in both
+built-in and custom templates. Leaving it out made a working mention look broken.
+Proof: `internal/notifications/webhook_test_mention_test.go`.
+
+The Discord, Slack, Teams, Mattermost, Gotify, PagerDuty and Pushover fitters read
+and write JSON through `decodeWebhookJSONBody` and `encodeWebhookJSONBody`. All of
+these except Gotify shorten a grouped firing list with `fitGroupedAlertLines`. Add
+a JSON provider by calling these helpers, not by copying them.
 
 ### SMTP delivery keeps the saved outbound policy (27 December 2026)
 

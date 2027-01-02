@@ -24,8 +24,11 @@ name. It keeps the alert type on the disclosure. A row without a summary
 keeps its type in the panel. A live reading already names its metric, so
 the clear rule follows directly. A narrow closed row shows the reading
 alone while it still meets the trigger. Show the trigger as well when
-space allows or the row is open. A stale or recovering reading keeps
-its status. Pulse warnings keep their next step.
+space allows, using the short phase label beside the reading. Opening
+the row shows the full explanation. Put the time and action below the
+reading when a narrow row would squeeze it, including a related alert
+inside a group. A stale or recovering reading keeps its status.
+Pulse warnings keep their next step.
 `AlertOverviewAlertCard.system-scope.test.tsx` covers all four cases.
 When just one alert needs acknowledgement, leave the action on that row.
 On a phone the check mark and Unacknowledge action identify acknowledged
@@ -292,6 +295,34 @@ including alongside unavailable local settlement. A failed health read hides
 stale actions, and local settlement alone supplies no terminal failure to dismiss. Accepted actions remain accepted when their follow-up
 read fails; refreshing restores controls when fresh degraded evidence is available.
 The card transition test and destination editing integration test cover these states.
+Recent delivery activity groups connection failures together for filtering.
+When the sender knows the cause, the row names it and suggests a first
+check. Keep general guidance for older attempts that lack a specific
+cause. The delivery card and destination presentation tests cover both.
+Keep the attempt count visible on a successful retry. On restart that
+row can be the only visible evidence of the earlier attempt. A first
+send and a recovery each keep their own count. See
+`AlertDeliveryLogCard.test.tsx` and the receiver restart cases.
+Treat an accepted email with a rejected recipient as a problem in
+activity, with an Open settings action when available. The saved
+rehearsal fails the check for that address without losing recovery.
+Only a direct test exposes the refused addresses in Technical details.
+Send recovery email only to addresses that accepted the alert or a
+reminder for it. A refusal on the alert and a successful recovery for
+the other addresses are separate outcomes. Verify both after restart in
+`TestRehearsalReportsRefusedAddressesAndKeepsRecoveryAfterRestart`.
+Use the recorded SMTP refusal for the next step on that attempt.
+Finishing a rehearsal retains the refused step on the failed phase.
+See `TestRehearsalKeepsTheRefusedSenderAfterFinish`.
+When an address refusal is followed by a lost connection before DATA,
+show the refusal in Recent delivery activity. Point to the recipient
+list once while Pulse retries. Reserve the inbox check for sends that
+could have arrived. See `alertDestinationsPresentation.test.ts`.
+Keep each keyboard focus ring inside the scrolling activity list,
+including Technical details, the grouped alert and Open settings.
+Keep the group size visible before expansion, separate from the attempt
+count. The long-message browser case checks a group on phone and desktop.
+See `AlertDeliveryLogCard.test.tsx` and the delivery browser checks.
 Notifications reads delivery health independently when destination settings cannot
 be loaded. The same health card supplies configuration-hold recovery guidance;
 saved destination details, editors and tests remain hidden until settings are readable.
@@ -3754,6 +3785,21 @@ nothing about a missing pod or node and restarts the count.
 `internal/alerts/kubernetes_lifecycle_test.go` and
 `internal/monitoring/kubernetes_alert_lifecycle_test.go` pin this.
 
+### A Kubernetes node that stays not ready alerts
+
+The `kubernetes_node_not_ready` incident opens one warning, on the node or on the
+machine it is shown with, once the node has been not ready for
+`kubernetesNotReadyGrace` (five minutes) without a break. Unlike other incidents,
+counting sync passes is not enough, because a reboot outlasts those.
+
+No new alert opens while the node is cordoned, its cluster isn't reporting, or its
+machine's agent-offline alert is open; the wait then starts again. Those reasons
+never close an open alert. It closes when the node is ready, or through
+`ReconcileKubernetesAlerts` when the node or cluster is gone. A machine whose agent
+reports before its cluster does, as after a restart, keeps it open. The Kubernetes
+switch (`DisableAllKubernetes`) governs it on an agent resource too, and so do the
+machine's own overrides. `internal/alerts/kubernetes_node_ready_test.go` pins this.
+
 ### One failing PBS datastore sends one message (25 December 2026)
 
 A datastore whose status cannot be read, or that is offline, used to raise four messages.
@@ -4606,6 +4652,18 @@ Incident-event filter chip and filter-action styling now routes through
 `frontend-modern/src/pages/Alerts.tsx` and
 `frontend-modern/src/features/alerts/OverviewTab.tsx` instead of allowing
 those alert timeline surfaces to fork their own filter presentation.
+Overview, History and Resource incidents show the current selection in
+one disclosure. Name one or two selected types or a single excluded type.
+Use a count for a longer selection. Closing the controls keeps the selection.
+When no events match, Show all events restores the list and returns focus
+to the filter summary. On a resource it opens the events and moves focus
+to the restored control.
+Resource incidents show the total on Events. Keep a different latest
+event in the preview. Show the breakdown for a mix of event types and
+the truncation count for long lists. Preserve every recorded event in
+the expanded list. See `AlertResourceIncidentsPanel.test.tsx`.
+`IncidentEventFilters.test.tsx` covers visibility and changes to the selection.
+`Alerts.helpers.test.ts` checks event ordering and unknown types.
 
 Alert incident acknowledged badges, timeline event cards, and note-editor
 presentation now also route through
@@ -4951,6 +5009,13 @@ reminders off it says so. A time in LastNotified records dispatch, so the
 message points to Recent delivery activity for the outcome of a send.
 `TestQuietHoursDiagnosisDistinguishesHeldDispatchFromReminder` covers both
 settings and a schedule edit.
+When a queued firing awaits confirmation after a restart, all destinations
+for that occurrence share the same observation. Updating the active alert
+with a fresh breach signals the waiters. Clearing the alert discards the
+wait and leaves cancellation in charge. The original grace deadline still
+applies if no new reading arrives. If the guest moves first, the wait
+follows the same occurrence to the new node. See
+`TestQuietHoursMoveConfirmsTheRestoredGuest`.
 The card's resource link resolves the owning platform page from alert
 metadata, never from message wording alone. Provider incidents land on
 canonical `vm`, `storage`, `network`, and `agent` resource types rather than a
@@ -5245,6 +5310,22 @@ count from the later of it and the start, so they come one after another.
 Before, all overdue levels were sent within seconds
 (`internal/alerts/escalation_wait_test.go`). The alerts overview exposes preset bounded holds,
 the exact local expiry, and an explicit Resume action over this API-owned state.
+Updating the record keeps the same alert controls mounted. The dialog
+continues to identify this occurrence if a live reading or a sibling changes.
+A new start time cannot inherit the last occurrence's open chooser.
+A refused change reports one error in the chooser or on the row. Retry
+clears it. A saved change uses the row state and a live announcement.
+Fall back to a notice if the row closed during the request. See
+`useAlertSnoozeState.test.tsx` and `AlertSnoozeAction.test.tsx`.
+
+On Overview, acknowledgement and undo use the same rule. The row and
+counts show what changed. Report a failure on its row and both counts
+of a partial group or bulk result together above the list. Retrying a
+failed action clears that result. An error belongs to the occurrence
+and acknowledgement state that started the request. A request that
+outlives the view still reports through the app in the same organisation.
+See `useAlertAcknowledgementState.test.tsx`, `useAlertOverviewState.test.tsx`
+and `OverviewTab.acknowledgementbusy.test.tsx`.
 
 ### Canonical threshold-override succession
 
@@ -5500,6 +5581,16 @@ alert that a maintenance window closed is held on its own terms (see
 `TestRecoveryFromMaintenanceWaitsForTheWindow` checks that a queue poll during
 maintenance cannot start the five minutes allowed for the alert to return.
 Only an eligible check starts that wait. Another hold resets it.
+The same policy decision that holds an alert gives the queue a time to
+check again. Snooze and maintenance use the current end time. A healthy
+recovery uses the end of its confirmation period. Recheck the current
+state at that time in case the hold changed. See
+`TestQueuedFiringWaitsForAcknowledgeAndSnooze` and
+`TestRecoveryFromMaintenanceWaitsForTheWindow`.
+When a user changes or ends a pause early, wake the copies for this
+occurrence just as a fresh reading wakes a restored firing. A routine
+reading during a snooze leaves its deadline alone. See
+`TestQueuedFiringWakesWhenThePauseChanges`.
 The internal alert
 dispatch path applies this terminal decision even for an already-active alert
 between a policy save and its reconciliation: it neither invokes a delivery
@@ -5620,6 +5711,12 @@ action while preserving that failure isolation. Direct tests have one persistent
 result beside the tested destination. A `deliveryPaused` response points
 to the delivery control or to an administrator. A confirmed change to live
 delivery during the test takes precedence over a delayed reply.
+An email test gives the result of one SMTP attempt. Show a temporary
+refusal as a failure until the user tests again. The delivery rehearsal
+still checks automatic retries through the queue.
+Testing a saved webhook leaves its live settings and recovery routing
+untouched, whether the test passes or fails. The original destination
+still receives the recovery for an alert that was open during the test.
 Delivery evidence remains notification truth. The delivery log card
 must not resolve, suppress, or re-evaluate alerts. It preserves the distinction
 between `AlertConfig.enabled` and `activationState` above.
@@ -6446,9 +6543,18 @@ notification APIs:
   the health warning and show just the destination check in the log.
 - **Unconfirmed delivery** uses the existing `unknown` cause. A lost final
   mail reply leaves acceptance uncertain. Ask the user to check the inbox
-  before retrying. When a later attempt succeeds, mark the earlier attempt
-  as unconfirmed and remove its retry advice. A confirmed retry cannot
-  establish whether the first message arrived.
+  before retrying. After a confirmed retry, flag a possible duplicate on
+  the earlier unconfirmed attempt and remove its retry advice. Do the
+  same for an interrupted HTTP reply. A successful retry cannot establish
+  whether the first message arrived.
+- **Delivery storage.** When a direct send succeeds but Pulse cannot save its delivery record,
+  show one storage warning. Explain what to check without marking that
+  message as rejected. Keep the count of failed deliveries visible and
+  offer details when retries have stopped. On refresh, clear the warning,
+  alert row and badge together once Pulse can save the outstanding records.
+  Preserve unrelated alerts. Verify with `AlertDeliveryHealthCard.test.tsx`,
+  `alertDestinationsPresentation.test.ts` and
+  `TestDirectRecoveryRefreshUpdatesMonitoring`.
 - **Phone touch targets:** Cause buttons in `AlertDeliveryHealthCard` and the
   cause and destination selects in `AlertDeliveryLogCard` use
   `min-h-11 sm:min-h-0` for 44px mobile touch targets.
@@ -6472,6 +6578,19 @@ triage contracts:
   (`getAlertDeliveryLogNextStep`). Show it once beside a first refusal.
   For a refused retry, keep the message check visible and the cause-specific
   step in `Delivery details` with the attempt count and original error.
+- Use the recorded connection issue for the same diagnosis as a direct
+  test or activity row. Count repeated pending or cancelled retries
+  once when they share a status and message. Keep each cause on its
+  destination and its message in details. Never merge a quiet-hours
+  hold with a retry or collapse a warning about a possible earlier copy.
+  The Pending badge covers a first attempt. Keep its queue status in
+  Delivery details without a second sentence on every destination.
+- Explain cancellation beside the finish button while alerts are
+  pending. Keep the recovery request time with the result. Never tell
+  someone a cancelled alert will continue after the rehearsal ends.
+- For consecutive first-attempt refusals with the same next step and
+  phase, show that step on the first row. Keep it under Delivery details
+  on the following rows. Never hide a warning about an earlier attempt.
 - `rehearsalDestinationType` recognises a `webhook:<id>` even when named
   `Email` or `Apprise`. This keeps the instructions accurate without settings
   access. `resolveRehearsalDestination` only resolves settings links and
@@ -6484,7 +6603,9 @@ triage contracts:
   has been requested or started, and the collapsed `Rehearse alert delivery`
   summary gains a `44px` phone touch target (`py-3 sm:py-0`) plus a failure
   badge (`Last rehearsal: N failed` or `N failed` beside `In progress`) when the
-  active or latest rehearsal failed.
+  active or latest rehearsal failed. Count a partially accepted message as
+  partial. If a different phase failed outright, count the destination once
+  as failed. Show Sent to some on each affected phase and the advice once.
 - Verified by `AlertDeliveryRehearsal.test.tsx`,
   `DestinationsTab.recoveryediting.test.tsx`, and comparable before/after
   desktop and phone browser captures on `/alerts/notifications`.
@@ -7088,6 +7209,10 @@ the webhook and Apprise destination validation contracts:
   `savedStartTLS`): changing the SMTP server, port, or turning off encryption
   while a password is saved renders an inline `role="alert"` beneath
   `Password / API key` until the operator re-enters the password or reverts.
+  Email setup and Notifications share `getAlertEmailPasswordHint`. Only
+  offer to keep an empty field if Pulse can use that saved password.
+  Apply the same rule to a saved Apprise key. Keep the single correction
+  visible if the address, port or encryption change blocks a test.
   After a clean `PUT /api/notifications/email`, `useAlertDestinationsState`
   clears the plaintext draft password and advances the saved destination
   baseline.
@@ -7123,6 +7248,12 @@ otherwise trigger immediate non-retryable HTTP 400/404 `rejected` failures:
   and size-limit protections while still allowing intentional custom Generic
   templates. Gotify URLs omitting `/message` receive an advisory notice with
   one-click `Add /message`.
+- In `WebhookConfigForm`, keep Add header and Add custom field available
+  with the default JSON. Show URL examples when the address uses variables.
+  Keep the warning about recoveries visible while editing a destination.
+  If settings fail to load, name the settings once. Let the Retry button
+  speak for itself in `AlertDestinationsLoadErrorCard`. Keep
+  stale settings and test controls hidden while the delivery log can load.
 - `useWebhookConfigState.selectService` preserves operator-entered custom
   headers (such as `Authorization` or `X-API-Key`) when switching services
   while replacing previous template defaults (`Content-Type`, PagerDuty
@@ -7140,6 +7271,9 @@ otherwise trigger immediate non-retryable HTTP 400/404 `rejected` failures:
 it says and which moves keep a draft are unchanged.
 
 ### Persistent inline alert destination test diagnostics with server-authoritative failure classes (20 December 2026)
+
+Keep the retry policy in Technical details with the reply. Show the
+cause and one specific check next to the Test button.
 
 - `AlertDestinationTestResultBanner` owns the result of a direct test on `/alerts/notifications`. Saved webhooks, the webhook editor, email and Apprise share `createAlertDestinationTestSentResult`. The heading gives the outcome once. Email adds an inbox check. The test actions in `useAlertDestinationsTabState` and `useAlertWebhookDestinationsState` leave the result beside the control until it is dismissed or superseded. A separate popup must not repeat it.
 - Failure classification comes solely from the server's authoritative `failureClass` field (`notifications.ClassifyNotificationFailureError` and `notifications.ClassFromHTTPStatus`), normalized by `normalizeAlertDestinationTestFailureClass` in `alertDestinationsPresentation.ts` with zero browser-side regex inference. For actionable classes, show the plain-language cause and one destination-specific check from `getAlertDeliveryLogNextStep`. Preserve a specific email security correction where available. Keep the server response in Technical details. `Not retried` applies only when `isDeliveryFailureClassNotRetried` is true. Show unclassified messages directly.
@@ -7236,6 +7370,24 @@ reports, which is how `internal/alerts/host.go` names it. The array's row and dr
 now show the alert. Alert identity, levels, counts and delivery are unchanged.
 Proof: `utils/__tests__/alerts.test.ts`.
 
+### A replication job that keeps failing raises an alert (1 January 2027)
+
+`internal/alerts/replication.go` owns `replication-failed`: one warning per
+Proxmox replication job, on the replicated guest, once Proxmox reports two
+failures in a row. The count is Proxmox's own, so there is no timer or setting.
+
+- A good sync, a count below two, or a job that is gone, disabled or being
+  removed clears it. A status that could not be read, or a guest Pulse does not
+  list, neither raises nor clears it.
+- It follows the guest's alert settings: all guests off, the guest's own
+  override, ignored prefixes and alert tags. Stopping the guest keeps it, and
+  removing the node clears it.
+- The message carries the count, the last good sync and the Proxmox error. The
+  alert has no threshold to show. Quiet hours treat it as `storage`.
+- A job that is late without failing does not alert.
+
+Proof: `replication_test.go`.
+
 ### What somebody asked for is an ordinary alert (24 December 2026)
 
 `internal/alerts/requested.go` owns the `requested-*` alert types: `requested-down`,
@@ -7328,6 +7480,11 @@ Proof: `TestDockerContainerSustainedForRunRestartsAfterReportingLeaseExpires`.
 A capacity alert reads "Node disk at 95.0%" for a machine and "Storage usage at 97.0%" for
 storage or a disk (`metricAlertMessage`). Before, both named only the resource. Shared
 storage is no longer said to be on "node cluster". Proof: `message_wording_test.go`.
+
+`Alert.DefaultMetricReading` matches the complete standard sentence for the
+resource, metric, reading and phase. Delivery can then avoid repeating the
+reading without stripping custom or historical context. See
+`TestDefaultMetricReadingRequiresTheWholeCurrentMessage`.
 
 ### Copies for notifications say why they go out (25 December 2026)
 

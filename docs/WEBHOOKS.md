@@ -4,26 +4,29 @@ Pulse includes built-in templates for popular services and a generic JSON templa
 
 ## 🚀 Quick Setup
 
-1. Go to **Alerts → Notifications**.
-2. Click **Add Webhook**.
-3. Choose a service. Follow **Setup Instructions** if shown. If built-in service presets fail to load from the server, Pulse shows an inline notice and still lets you configure a **Generic** webhook manually.
-4. Enter a non-empty name, a non-empty URL, and any service-required custom fields (marked `(required)`, such as Pushover's `token` and `user`). Inline guidance names any missing required field before saving or testing.
-5. Enable a webhook to test it. **Test** is disabled while the destination is switched off. **Delete** asks for inline confirmation (**Confirm delete** / **Cancel**) before removing it.
-6. Clicking **Test** on a webhook card or inside the webhook editor keeps the result in a persistent, dismissible inline banner (**Test passed**, **Test sent, delivery paused**, or **Test failed** with the server's failure category, **Not retried** badge, guidance, and expandable **Technical details**). See [read inline destination test results](ALERTING.md#read-inline-destination-test-results).
+1. In **Alerts → Notifications**, select **Add Webhook**.
+2. Choose a service. Follow **Setup Instructions** if shown. If the presets
+   fail to load, you can still set up a **Generic** webhook.
+3. Enter a name, the URL and any fields marked `(required)`. Pushover needs
+   `token` and `user`. Pulse flags missing fields before you test or save.
+4. Enable the webhook to use **Test**. Test the draft in the editor or
+   the saved webhook on its card. Read the result beside the button. Select
+   **Dismiss** to close it. For a failure, open **Technical details** for
+   the server response. If you see **Not retried**, fix the cause first.
+   See how to [read inline destination test results](ALERTING.md#read-inline-destination-test-results).
 
-A successful **Test** is not proof of queued alert delivery. For missing alerts
-or rejected requests, follow the [notification troubleshooting guide](TROUBLESHOOTING.md#test-succeeds-but-real-alerts-are-missing)
-before retrying retained failures. In particular, a destination edit does not
-replace the settings saved in an old queued delivery; a retry can still use its
-original URL and credentials. For built-in Telegram's "message text is empty"
-error despite a successful Test, see the [Telegram delivery checks](TROUBLESHOOTING.md#telegram-test-works-but-real-alerts-say-message-text-is-empty).
+A test can pass while real alerts fail. Check the
+[troubleshooting guide](TROUBLESHOOTING.md#test-succeeds-but-real-alerts-are-missing)
+before retrying. A queued alert keeps its original URL and credentials
+after an edit. For Telegram’s “message text is empty” error, see the
+[Telegram delivery checks](TROUBLESHOOTING.md#telegram-test-works-but-real-alerts-say-message-text-is-empty).
 
-To verify saved webhooks through the real persistent queue and recovery path
-without waiting for an outage, expand **Rehearse alert delivery** in
-**Alerts → Notifications**. Failing rows show inline failure categories,
-**Not retried**, **Disabled**, and **Removed** badges, **Open settings** links,
-and a **Recovery delivery** summary once recovery starts. See
-[rehearse the saved delivery path](ALERTING.md#rehearse-the-saved-delivery-path).
+To check saved routing and recovery, expand **Rehearse alert delivery** in
+**Alerts → Notifications**. Check each destination under **Delivery results**.
+Open **Delivery details** for the cause or **Open settings** to fix it.
+See [rehearse the saved delivery path](ALERTING.md#rehearse-the-saved-delivery-path).
+
+To remove a webhook, select **Delete**, then **Confirm delete** or **Cancel**.
 When you disable or delete a webhook that an escalation level still targets,
 open **Alerts → Schedule → Alert escalation** to repair the level with
 **Use enabled destinations**, **Remove unavailable**, or **Open Notifications**.
@@ -59,7 +62,8 @@ Before you save or test a webhook in **Alerts → Notifications**, Pulse checks 
 
 ## 🎨 Custom Templates
 
-For generic webhooks, use Go templates to format the JSON payload.
+For a **Generic** webhook, open **Message format** to write a Go template
+for the JSON payload. Clear the template to use **Default JSON** again.
 
 **Variables (common):**
 - `{{.ID}}`, `{{.Event}}`, `{{.MessageKey}}`, `{{.Level}}`, `{{.Type}}`
@@ -71,7 +75,7 @@ For generic webhooks, use Go templates to format the JSON payload.
 - `{{.CustomFields.<name>}}` (user-defined fields in the UI)
 - `{{.Metadata}}` (alert metadata map)
 - `{{.AlertCount}}`, `{{.Alerts}}` (grouped alerts)
-- `{{.Mention}}` (platform-specific mention, if configured)
+- `{{.Mention}}` (platform-specific mention, if configured. **Test** sends it too, so a test can notify a whole channel. Versions up to v6.12.0 left it out of tests)
 
 **Convenience fields:**
 - `{{.ValueFormatted}}`, `{{.ThresholdFormatted}}` (value and threshold with the
@@ -180,6 +184,11 @@ including for a grouped notification, so keep what it renders for `{{.Alerts}}`
 short.
 
 ### Discord embed limits and long messages
+
+For direct **Discord** webhooks, Pulse asks Discord to
+[confirm the post](https://docs.discord.com/developers/resources/webhook#execute-webhook).
+If a test succeeds but the channel stays empty, remove `wait=false` from
+the webhook URL. Pulse respects an explicit setting.
 
 Discord rejects a whole webhook message with HTTP 400 when any embed field
 name or value is empty, or when an embed exceeds Discord's character or count
@@ -826,14 +835,15 @@ cookies into commands, URLs or reports.
 ### Delivery and missing events
 
 Audit forwarding is **best effort**, not guaranteed delivery of every event.
-Its in-memory queue holds at most 1,000 events and drops new events when full.
-A restart does not replay that queue from stored history. Each destination gets
+Each destination has its own in-memory queue, which holds at most 1,000 events
+and drops new events when full, so a receiver that is down does not hold back
+the others. A restart does not replay a queue from stored history. Each event gets
 up to four attempts (the initial request plus three retries), with waits of
 1, 5 and 30 seconds and a 30-second request timeout. These bounds are not a
 total delivery deadline. Only an HTTP 2xx response counts as send success; it
 does not prove the receiver verified or durably stored the event.
 
-Three workers can deliver concurrently, so receivers must tolerate duplicates
+Three workers deliver to each destination concurrently, so receivers must tolerate duplicates
 and out-of-order arrival. After the attempts are exhausted there is **no audit
 dead-letter queue or automatic history replay**. Alert **Recent delivery
 activity**, **Dismiss** and **Retry** do not recover audit deliveries. Removing
@@ -925,7 +935,7 @@ supply `X-Pulse-Org-ID`, it must name an organisation the token already allows.
 | `400 invalid_org` | Confirm the Pulse instance and exact organisation ID. An ID from another installation is not a destination on this one. |
 | `403 access_denied` | Check the selected header/cookie and the token's organisation binding, or the signed-in user's membership. Adding scopes does not grant access to another organisation. |
 | `403 default_org_access_denied` | A signed-in user without an API token targeted `default` in shared-process multi-organisation mode without instance-administrator authority or explicit `default` membership. Switch to an organisation the user belongs to, or have an instance administrator grant `default` access. |
-| `403 org_suspended` | The organisation is suspended or pending deletion. Stop the integration change; renaming, recreating or re-enrolling it is not access recovery. |
+| `403 org_suspended` | The organisation is suspended or pending deletion. Stop the integration change. Renaming or re-enrolling it does not restore access. Only the administrator of the Pulse service can lift a suspension. |
 
 Read the error code and message locally: HTTP `403` alone does not distinguish
 organisation access from a missing scope or another gate. Do not replace a

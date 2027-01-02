@@ -26,6 +26,7 @@ import {
   getAlertBucketCountLabel,
   getAlertFilteredEmptyState,
   getAlertTimelineEventTypeLabel,
+  getAlertTimelineSelectionLabel,
   getAlertTimelineFailureState,
   getAlertTimelineFilterLabel,
   getAlertTimelineQuickFilterLabel,
@@ -50,7 +51,7 @@ describe('alert overview grouping presentation', () => {
     expect(
       getAlertOverviewGroupDisclosureLabel({ count: 1, correlated: true, expanded: true }),
     ).toBe('Hide');
-    expect(getAlertOverviewGroupAcknowledgeLabel(3)).toBe('Acknowledge all (3)');
+    expect(getAlertOverviewGroupAcknowledgeLabel(3)).toBe('Acknowledge group (3)');
   });
 });
 
@@ -90,10 +91,8 @@ describe('alertOverviewPresentation', () => {
   it('presents snooze as a bounded delivery hold while monitoring continues', () => {
     expect(getAlertOverviewSnoozeOptionLabel('oneHour')).toBe('For 1 hour');
     expect(getAlertOverviewSnoozeOptionLabel('tomorrowMorning')).toBe('Until tomorrow at 9:00');
-    expect(getAlertOverviewSnoozeFailureNotification(false)).toBe('Failed to snooze alert');
-    expect(getAlertOverviewSnoozeFailureNotification(true)).toBe(
-      'Failed to resume alert notifications',
-    );
+    expect(getAlertOverviewSnoozeFailureNotification(false)).toBe('Snooze failed. Try again.');
+    expect(getAlertOverviewSnoozeFailureNotification(true)).toBe('Resume failed. Try again.');
   });
 
   it('returns canonical alert history search and empty-state copy', () => {
@@ -163,12 +162,25 @@ describe('alertOverviewPresentation', () => {
     expect(getAlertTimelineFilterLabel('compact')).toBe('Filters');
     expect(getAlertTimelineQuickFilterLabel('all')).toBe('All');
     expect(getAlertTimelineQuickFilterLabel('none')).toBe('None');
-    expect(getAlertTimelineEventTypeLabel('command')).toBe('Cmd');
+    expect(getAlertTimelineEventTypeLabel('command')).toBe('Command');
     expect(getAlertTimelineEventTypeLabel('unknown_event')).toBe('unknown_event');
   });
 
+  it('names a hidden event instead of one arbitrary selected event', () => {
+    const types = ['alert_fired', 'alert_acknowledged', 'alert_resolved', 'note', 'command'];
+    const summary = (...selected: string[]) =>
+      getAlertTimelineSelectionLabel(types, new Set(selected));
+
+    expect(summary()).toBe('None');
+    expect(summary(...types)).toBe('All');
+    expect(summary('alert_acknowledged')).toBe('Acknowledged');
+    expect(summary('note', 'alert_fired')).toBe('Fired, Note');
+    expect(summary(...types.slice(0, 3))).toBe('3 of 5');
+    expect(summary(...types.slice(1))).toBe('All except Fired');
+  });
+
   it('returns canonical active alert card presentation', () => {
-    const closed = { acknowledged: false, processing: false, expanded: false };
+    const closed = { acknowledged: false, expanded: false };
     const resourceClassName = 'text-sm font-semibold truncate text-base-content';
     expect(getAlertOverviewCardPresentation({ level: 'critical', ...closed })).toEqual({
       cardClassName: 'border-l-4 transition-all border-l-red-500 dark:border-l-red-500 bg-surface',
@@ -179,11 +191,10 @@ describe('alertOverviewPresentation', () => {
       getAlertOverviewCardPresentation({
         level: 'warning',
         acknowledged: true,
-        processing: true,
         expanded: false,
       }),
     ).toEqual({
-      cardClassName: 'border-l-4 transition-all opacity-50 border-l-border bg-surface-alt',
+      cardClassName: 'border-l-4 transition-all border-l-border bg-surface-alt',
       iconClassName: 'mr-2 shrink-0 transition-all text-green-600 dark:text-green-400',
       resourceClassName,
     });
@@ -209,7 +220,7 @@ describe('alertOverviewPresentation', () => {
   });
 
   it('reveals the whole resource name when an alert opens', () => {
-    const state = { level: 'critical', acknowledged: false, processing: false };
+    const state = { level: 'critical', acknowledged: false };
     const closed = getAlertOverviewCardPresentation({ ...state, expanded: false });
     const open = getAlertOverviewCardPresentation({ ...state, expanded: true });
     expect(closed.resourceClassName).toContain('truncate');
@@ -250,6 +261,9 @@ describe('alertOverviewPresentation', () => {
     );
     expect(getAlertOverviewTimelineActionLabel(false)).toBe('Línea de tiempo');
     expect(getAlertOverviewBulkAcknowledgedNotification(2)).toBe('2 alertas reconocidas.');
+    expect(getAlertOverviewBulkAcknowledgeFailureNotification(2, 3)).toBe(
+      'Reconocidas (3), fallidas (2).',
+    );
     expect(getAlertOverviewBulkAcknowledgeFailureNotification(1)).toBe(
       'No se pudo reconocer 1 alerta.',
     );

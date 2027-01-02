@@ -3,8 +3,6 @@ package notifications
 import (
 	"errors"
 	"fmt"
-	"html"
-	"strings"
 
 	"github.com/rcourtman/pulse-go-rewrite/internal/alerts"
 	"github.com/rs/zerolog/log"
@@ -21,15 +19,23 @@ func alertListThreadID(alertList []*alerts.Alert) string {
 	return alertThreadMessageID(alertList[0].ID, alertList[0].StartTime)
 }
 
-// deliveredToSomeRecipients settles an alert email that reached at least one
-// recipient as delivered, so it is not sent twice and its recovery follows.
-// The refusal is already logged, and a test email still reports it.
-func deliveredToSomeRecipients(err error) error {
+// EmailRecipientsRefusedCode distinguishes partial acceptance from a
+// rejected message in destination tests and delivery rehearsals.
+const EmailRecipientsRefusedCode = "some_recipients_refused"
+
+// someEmailRecipientsRefused requires acceptance of the completed message.
+// A refused address alone does not establish delivery to anyone.
+func someEmailRecipientsRefused(err error) bool {
+	_, partial := partialEmailReceipt(err)
+	return partial
+}
+
+func partialEmailReceipt(err error) (emailRecipientSet, bool) {
 	var refused *EmailRecipientsRefusedError
 	if errors.As(err, &refused) {
-		return nil
+		return refused.accepted, true
 	}
-	return err
+	return "", false
 }
 
 func (n *NotificationManager) sendAlertEmail(job notificationDeliveryJob) error {
@@ -43,19 +49,11 @@ func (n *NotificationManager) sendAlertEmail(job notificationDeliveryJob) error 
 	publicURL := n.GetPublicURL()
 	var subject, htmlBody, textBody string
 	if job.Event == eventResolved {
-		subject, htmlBody, textBody = buildResolvedNotificationContent(job.Alerts, job.ResolvedAt, publicURL)
+		subject, htmlBody, textBody = resolvedContentWithBranding(job.Alerts, job.ResolvedAt, publicURL, branding)
 		if subject == "" && textBody == "" {
 			return FailfWithClass(NotificationFailureConfiguration, "failed to build resolved email content")
 		}
 		job.Alerts = compactAlerts(job.Alerts)
-		if branding.FooterNote != "" {
-			if !strings.HasSuffix(textBody, "\n") {
-				textBody += "\n"
-			}
-			textBody += branding.FooterNote + "\n"
-			htmlBody = "<pre style=\"font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \\\"Liberation Mono\\\", \\\"Courier New\\\", monospace\">" +
-				html.EscapeString(textBody) + "</pre>"
-		}
 		subject = resolvedEmailSubjectWithBranding(job.Alerts, branding)
 	} else {
 		job.Alerts = compactAlerts(job.Alerts)
@@ -64,13 +62,17 @@ func (n *NotificationManager) sendAlertEmail(job notificationDeliveryJob) error 
 		}
 		subject, htmlBody, textBody = EmailTemplateWithBranding(job.Alerts, len(job.Alerts) == 1, publicURL, branding)
 	}
-	return deliveredToSomeRecipients(n.sendHTMLEmailForJob(job, subject, htmlBody, textBody))
+	return n.sendHTMLEmailForJob(job, subject, htmlBody, textBody)
 }
 
-func (n *NotificationManager) sendSingleEmailWithError(alert *alerts.Alert, config EmailConfig) error {
-	job := notificationDeliveryJob{Type: "email", Event: eventAlert, Alerts: []*alerts.Alert{alert}, EmailConfig: &config}
-	subject, htmlBody, textBody := EmailTemplateWithBranding(job.Alerts, true, n.GetPublicURL(), config.Branding())
-	return n.sendHTMLEmailForJob(job, subject, htmlBody, textBody)
+func (n *NotificationManager) sendTestEmail(alert *alerts.Alert, config EmailConfig) error {
+	return n.sendAlertEmail(notificationDeliveryJob{
+		Type:        "email",
+		Event:       eventAlert,
+		Alerts:      []*alerts.Alert{alert},
+		EmailConfig: &config,
+		manualTest:  true,
+	})
 }
 
 func effectiveEmailRecipients(config EmailConfig) []string {
@@ -161,19 +163,21 @@ func (n *NotificationManager) sendHTMLEmailForJob(job notificationDeliveryJob, s
 	}
 
 	manager, recipients := n.emailDeliveryManager(config)
-	// One worker serves this destination. Sleeping through transport retries
-	// holds every other alert and hides the failed attempts from the queue.
-	// Only this send's private configuration changes. The rate window stays
-	// shared and direct sends retain their own retry policy.
-	if job.QueueID != "" {
+	// The queue schedules retries for live alerts. A manual test returns
+	// the first verdict and waits for the user to try again. Neither can
+	// change the retry policy or rate window of another send.
+	// A firing can also have a restricted envelope if the server hung
+	// up after refusing an address on an earlier attempt.
+	manager.recoveryRecipients = job.emailRecipients
+	manager.queuedMessageKey = job.queuedMessageKey()
+	if manager.queued() || job.manualTest {
 		manager.config.MaxRetries = 0
-		manager.queued = true
 	}
 
 	log.Info().
 		Str("smtp", fmt.Sprintf("%s:%d", config.SMTPHost, config.SMTPPort)).
 		Str("from", config.From).
-		Strs("to", recipients).
+		Int("configuredRecipients", len(recipients)).
 		Bool("hasAuth", manager.config.AuthRequired).
 		Bool("startTLS", manager.config.StartTLS).
 		Msg("attempting to send email via SMTP with enhanced support")
@@ -181,20 +185,22 @@ func (n *NotificationManager) sendHTMLEmailForJob(job notificationDeliveryJob, s
 	err := manager.SendEmailThreaded(subject, htmlBody, textBody, alertListThreadID(job.Alerts))
 
 	if err != nil {
+		if someEmailRecipientsRefused(err) {
+			log.Warn().Msg("mail server accepted the message for only some recipients")
+			return err
+		}
 		if errors.As(err, new(*webhookRateHold)) {
 			return err
 		}
 		log.Error().
 			Err(err).
 			Str("smtp", fmt.Sprintf("%s:%d", config.SMTPHost, config.SMTPPort)).
-			Strs("recipients", recipients).
 			Msg("failed to send email notification")
+		if manager.queued() {
+			return err
+		}
 		return fmt.Errorf("failed to send email: %w", err)
 	}
 
-	log.Info().
-		Strs("recipients", recipients).
-		Int("recipientCount", len(recipients)).
-		Msg("email notification sent successfully")
 	return nil
 }

@@ -7,7 +7,6 @@ import X from 'lucide-solid/icons/x';
 import { ActionIconButton } from '@/components/shared/Button';
 import { FormTextarea } from '@/components/shared/FormTextarea';
 import { TogglePrimitive } from '@/components/shared/Toggle';
-import { StatusBadge } from '@/components/shared/StatusBadge';
 import { ThresholdSlider } from '@/components/Workloads/ThresholdSlider';
 import { TableCell, TableRow } from '@/components/shared/Table';
 import { ResourceNameWithWebInterfaceLink } from '@/components/shared/WebInterfaceLink';
@@ -23,8 +22,10 @@ import {
   ALERT_RESOURCE_TABLE_SLIDER_METRICS,
   alertResourceSupportsMetric,
   buildAlertResourceEditPayload,
+  formatAlertResourceColumnLabel,
   formatAlertResourceMetricValueText,
   getAlertResourceColumnKind,
+  getAlertResourceEnabledDefault,
   getAlertResourceLabel,
   getAlertResourceName,
   getAlertResourceInitialEditMetric,
@@ -36,6 +37,7 @@ import {
   getAlertResourceRelaxedTriggerSummary,
   isAlertResourceMetricOff,
   isAlertResourceMetricOverridden,
+  isAlertResourceTemperatureMetric,
   normalizeAlertResourceMetricKey,
   type AlertResourceThresholdMap,
 } from './alertResourceTableModel';
@@ -45,6 +47,7 @@ import type { Resource } from '@/features/alerts/thresholds/tableTypes';
 import { AlertResourceMetricEditor } from './AlertResourceMetricEditor';
 import {
   AlertResourceMetricValue,
+  AlertResourcePostureControl,
   AlertResourceRowOfflineControl,
 } from './AlertResourceTableControls';
 import { AlertResourceRelaxedTriggers } from './AlertResourceRelaxedTriggers';
@@ -84,6 +87,7 @@ interface AlertResourceTableRowProps {
   ) => void;
   globalDisableFlag?: () => boolean;
   globalDisableOfflineFlag?: () => boolean;
+  hardGlobalDisableOfflineFlag?: () => boolean;
   editingNote: () => string;
   setEditingNote: (value: string) => void;
   activeMetricInput: () => { resourceId: string; metric: string } | null;
@@ -332,7 +336,6 @@ export function AlertResourceTableRow(props: AlertResourceTableRowProps) {
 
           if (metric === 'backup' || metric === 'snapshot') {
             const onToggle = metric === 'backup' ? props.onToggleBackup : props.onToggleSnapshot;
-            const titlePrefix = metric === 'backup' ? 'Backup' : 'Snapshot';
 
             return (
               <TableCell class={`${getPlatformTableCellClassForKind('badge')} align-middle`}>
@@ -345,16 +348,13 @@ export function AlertResourceTableRow(props: AlertResourceTableRowProps) {
                   }
                 >
                   <div class="flex items-center justify-center">
-                    <StatusBadge
-                      isEnabled={props.resource[metric]?.enabled ?? true}
-                      disabled={isReadOnly()}
-                      onToggle={() => {
-                        if (isReadOnly()) return;
-                        onToggle?.(props.resource.id);
-                      }}
-                      titleEnabled={`${titlePrefix} alerts enabled. Click to disable for this resource.`}
-                      titleDisabled={`${titlePrefix} alerts disabled. Click to enable for this resource.`}
-                      ariaLabel={`${titlePrefix} alerts for ${resourceLabel()}`}
+                    <AlertResourcePostureControl
+                      metric={metric}
+                      enabled={props.resource[metric]?.enabled ?? true}
+                      resourceDisabled={Boolean(props.resource.disabled)}
+                      readOnly={isReadOnly()}
+                      resourceLabel={resourceLabel()}
+                      onToggle={() => onToggle?.(props.resource.id)}
                     />
                   </div>
                 </Show>
@@ -406,7 +406,7 @@ export function AlertResourceTableRow(props: AlertResourceTableRowProps) {
                         }}
                         class="cursor-pointer hover:bg-surface-hover rounded-sm px-1 py-0.5 transition-colors focus:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-400"
                         title={ALERT_RESOURCE_TABLE_EDIT_METRIC_TITLE}
-                        aria-label={`Edit ${column} threshold for ${resourceLabel()}: ${metricValueText(metric, displayValue(metric))}`}
+                        aria-label={`Edit ${formatAlertResourceColumnLabel(column)} threshold for ${resourceLabel()}: ${metricValueText(metric, displayValue(metric))}`}
                       >
                         <AlertResourceMetricValue
                           value={displayValue(metric)}
@@ -420,54 +420,30 @@ export function AlertResourceTableRow(props: AlertResourceTableRowProps) {
                 >
                   <div class="flex w-full flex-col items-center justify-center gap-1.5">
                     <Show when={ALERT_RESOURCE_TABLE_SLIDER_METRICS.has(metric)}>
-                      {(() => {
-                        const isTemperatureMetric =
-                          metric === 'temperature' || metric === 'diskTemperature';
-                        const sliderMin = Math.max(0, bounds.min);
-                        const sliderMax = isTemperatureMetric
-                          ? Math.max(sliderMin, bounds.max > 0 ? bounds.max : 120)
-                          : bounds.max;
-                        const defaultSliderValue = () => {
-                          if (metric === 'disk') return 90;
-                          if (metric === 'memory') return 85;
-                          if (metric === 'temperature') return 80;
-                          if (metric === 'diskTemperature') return 55;
-                          return 80;
-                        };
-                        const currentSliderValue = () => {
-                          const editingVal = props.editingThresholds()?.[metric];
-                          if (typeof editingVal === 'number' && editingVal >= 0) {
-                            return Math.round(editingVal);
+                      <div class="w-full min-w-24 max-w-36">
+                        <ThresholdSlider
+                          value={Math.max(
+                            bounds.min,
+                            Math.min(
+                              bounds.max,
+                              Math.round(
+                                displayValue(metric) > 0
+                                  ? displayValue(metric)
+                                  : getAlertResourceEnabledDefault(metric),
+                              ),
+                            ),
+                          )}
+                          onChange={(val) => updateEditingThreshold(metric, val)}
+                          type={
+                            isAlertResourceTemperatureMetric(metric)
+                              ? 'temperature'
+                              : (metric as 'cpu' | 'memory' | 'disk')
                           }
-                          const currentDisplayValue = displayValue(metric);
-                          if (typeof currentDisplayValue === 'number' && currentDisplayValue >= 0) {
-                            return Math.round(currentDisplayValue);
-                          }
-                          return defaultSliderValue();
-                        };
-
-                        return (
-                          <div class="w-full min-w-24 max-w-36">
-                            <ThresholdSlider
-                              value={Math.max(sliderMin, Math.min(sliderMax, currentSliderValue()))}
-                              onChange={(val) => {
-                                props.setEditingThresholds({
-                                  ...props.editingThresholds(),
-                                  [metric]: val,
-                                });
-                              }}
-                              type={
-                                isTemperatureMetric
-                                  ? 'temperature'
-                                  : (metric as 'cpu' | 'memory' | 'disk')
-                              }
-                              min={sliderMin}
-                              max={sliderMax}
-                              disabled={isDisabled()}
-                            />
-                          </div>
-                        );
-                      })()}
+                          min={bounds.min}
+                          max={bounds.max}
+                          disabled={isDisabled()}
+                        />
+                      </div>
                     </Show>
                     <AlertResourceMetricEditor
                       metric={metric}
@@ -504,6 +480,7 @@ export function AlertResourceTableRow(props: AlertResourceTableRowProps) {
             readOnly={isReadOnly()}
             globalDisableFlag={props.globalDisableFlag?.() ?? false}
             globalDisableOfflineFlag={props.globalDisableOfflineFlag?.() ?? false}
+            hardGlobalDisableOffline={props.hardGlobalDisableOfflineFlag?.() ?? false}
             globalOfflineSeverity={props.globalOfflineSeverity}
             onSetOfflineState={props.onSetOfflineState}
             onToggleNodeConnectivity={props.onToggleNodeConnectivity}

@@ -144,6 +144,7 @@ type resolvedEmailAddresses struct {
 	from    *mail.Address
 	to      []*mail.Address
 	replyTo *mail.Address
+	refused []string
 }
 
 func resolveEmailAddress(fieldName, value string) (*mail.Address, error) {
@@ -160,11 +161,19 @@ func resolveRecipientAddresses(values []string) ([]*mail.Address, error) {
 	}
 
 	resolved := make([]*mail.Address, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
 	for i, value := range values {
 		addr, err := resolveEmailAddress("recipient", value)
 		if err != nil {
 			return nil, fmt.Errorf("recipient %d: %w", i+1, err)
 		}
+		// Apply the same case rule as normalizeEmailConfig to the parsed
+		// mailbox. Keep the first name for both the To header and envelope.
+		key := strings.ToLower(addr.Address)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
 		resolved = append(resolved, addr)
 	}
 	return resolved, nil
@@ -181,6 +190,11 @@ func (e *EnhancedEmailManager) resolveEmailAddresses() (resolvedEmailAddresses, 
 		return resolvedEmailAddresses{}, err
 	}
 
+	to, refused, err := e.recoveryRecipients.selectRecipients(to)
+	if err != nil {
+		return resolvedEmailAddresses{}, err
+	}
+
 	var replyTo *mail.Address
 	if strings.TrimSpace(e.config.ReplyTo) != "" {
 		replyTo, err = resolveEmailAddress("reply-to", e.config.ReplyTo)
@@ -193,6 +207,7 @@ func (e *EnhancedEmailManager) resolveEmailAddresses() (resolvedEmailAddresses, 
 		from:    from,
 		to:      to,
 		replyTo: replyTo,
+		refused: refused,
 	}, nil
 }
 
@@ -354,8 +369,21 @@ func resolveSMTPEHLOHostname(localHost, fromRaw string) string {
 	return fallbackSMTPDomain
 }
 
-func buildEmailMessageID(from *mail.Address, now time.Time) string {
+type emailMessageIdentity struct {
+	threadID  string
+	queuedKey string
+}
+
+func (id emailMessageIdentity) messageID(from *mail.Address, now time.Time) string {
 	domain := emailAddressDomain(from)
+	// A retry retransmits the same message. The incident thread also
+	// includes independent reminders and the recovery.
+	if id.queuedKey != "" {
+		if domain == "" {
+			domain = fallbackSMTPDomain
+		}
+		return fmt.Sprintf("<%s@%s>", id.queuedKey, domain)
+	}
 	if domain == "" {
 		host, _ := os.Hostname()
 		domain = resolveSMTPEHLOHostname(host, "")
@@ -370,7 +398,7 @@ func buildEmailMessageID(from *mail.Address, now time.Time) string {
 	return fmt.Sprintf("<%d.%s@%s>", now.UnixNano(), token, domain)
 }
 
-func writeEmailMessageHeaders(message *bytes.Buffer, addresses resolvedEmailAddresses, subject, contentType, threadID string, now time.Time) error {
+func writeEmailMessageHeaders(message *bytes.Buffer, addresses resolvedEmailAddresses, subject, contentType string, id emailMessageIdentity, now time.Time) error {
 	if _, err := fmt.Fprintf(message, "From: %s\r\n", addresses.from.String()); err != nil {
 		return fmt.Errorf("write from header: %w", err)
 	}
@@ -388,10 +416,10 @@ func writeEmailMessageHeaders(message *bytes.Buffer, addresses resolvedEmailAddr
 	if _, err := fmt.Fprintf(message, "Date: %s\r\n", now.Format(time.RFC1123Z)); err != nil {
 		return fmt.Errorf("write date header: %w", err)
 	}
-	if _, err := fmt.Fprintf(message, "Message-ID: %s\r\n", buildEmailMessageID(addresses.from, now)); err != nil {
+	if _, err := fmt.Fprintf(message, "Message-ID: %s\r\n", id.messageID(addresses.from, now)); err != nil {
 		return fmt.Errorf("write message-id header: %w", err)
 	}
-	if err := writeEmailThreadingHeaders(message, threadID); err != nil {
+	if err := writeEmailThreadingHeaders(message, id.threadID); err != nil {
 		return err
 	}
 	if _, err := message.WriteString("MIME-Version: 1.0\r\n"); err != nil {
@@ -421,13 +449,13 @@ func buildAlternativeBody(textBody, htmlBody string) (string, []byte, error) {
 	return writer.Boundary(), body.Bytes(), nil
 }
 
-func buildMultipartEmailMessage(addresses resolvedEmailAddresses, subject, htmlBody, textBody, threadID string, now time.Time) ([]byte, error) {
+func buildMultipartEmailMessage(addresses resolvedEmailAddresses, subject, htmlBody, textBody string, id emailMessageIdentity, now time.Time) ([]byte, error) {
 	boundary, body, err := buildAlternativeBody(textBody, htmlBody)
 	if err != nil {
 		return nil, err
 	}
 	var message bytes.Buffer
-	if err := writeEmailMessageHeaders(&message, addresses, subject, fmt.Sprintf("multipart/alternative; boundary=%q", boundary), threadID, now); err != nil {
+	if err := writeEmailMessageHeaders(&message, addresses, subject, fmt.Sprintf("multipart/alternative; boundary=%q", boundary), id, now); err != nil {
 		return nil, err
 	}
 	if _, err := message.Write(body); err != nil {
@@ -436,15 +464,15 @@ func buildMultipartEmailMessage(addresses resolvedEmailAddresses, subject, htmlB
 	return message.Bytes(), nil
 }
 
-func buildMultipartEmailMessageWithAttachments(addresses resolvedEmailAddresses, subject, htmlBody, textBody string, attachments []EmailAttachment, threadID string, now time.Time) ([]byte, error) {
+func buildMultipartEmailMessageWithAttachments(addresses resolvedEmailAddresses, subject, htmlBody, textBody string, attachments []EmailAttachment, id emailMessageIdentity, now time.Time) ([]byte, error) {
 	if len(attachments) == 0 {
-		return buildMultipartEmailMessage(addresses, subject, htmlBody, textBody, threadID, now)
+		return buildMultipartEmailMessage(addresses, subject, htmlBody, textBody, id, now)
 	}
 
 	var message bytes.Buffer
 	var body bytes.Buffer
 	mixedWriter := multipart.NewWriter(&body)
-	if err := writeEmailMessageHeaders(&message, addresses, subject, fmt.Sprintf("multipart/mixed; boundary=%q", mixedWriter.Boundary()), threadID, now); err != nil {
+	if err := writeEmailMessageHeaders(&message, addresses, subject, fmt.Sprintf("multipart/mixed; boundary=%q", mixedWriter.Boundary()), id, now); err != nil {
 		return nil, err
 	}
 
@@ -615,10 +643,15 @@ func resolveProviderUsername(config EmailProviderConfig) string {
 
 // EnhancedEmailManager extends email functionality with provider support
 type EnhancedEmailManager struct {
-	config        EmailProviderConfig
-	rateLimit     *RateLimiter
-	localHostname func() (string, error)
-	queued        bool
+	config             EmailProviderConfig
+	rateLimit          *RateLimiter
+	localHostname      func() (string, error)
+	queuedMessageKey   string
+	recoveryRecipients emailRecipientSet
+}
+
+func (e *EnhancedEmailManager) queued() bool {
+	return e.queuedMessageKey != ""
 }
 
 func (e *EnhancedEmailManager) ehloHostname() string {
@@ -737,6 +770,34 @@ func (e *EmailAcceptanceUnconfirmedError) Error() string {
 }
 func (e *EmailAcceptanceUnconfirmedError) Unwrap() error { return e.Err }
 
+// emailRefusalError describes the step the relay rejected. The reply text
+// alone cannot establish whether the relay had seen any recipients or data.
+type emailRefusalError struct {
+	step  string
+	cause error
+}
+
+func (e *emailRefusalError) Error() string { return e.cause.Error() }
+func (e *emailRefusalError) Unwrap() error { return e.cause }
+
+func emailRefusalAt(step string, err error) error {
+	var reply *textproto.Error
+	if errors.As(err, &reply) && ClassFromSMTPCode(reply.Code) == NotificationFailureRejected {
+		return &emailRefusalError{step: step, cause: err}
+	}
+	return err
+}
+
+// EmailRefusal reports the refused command and reply for tests and queued
+// attempts. A partial delivery has its own result.
+func (class NotificationFailureClass) EmailRefusal(err error) (step, detail string) {
+	var refusal *emailRefusalError
+	if class == NotificationFailureRejected && errors.As(err, &refusal) {
+		return refusal.step, refusal.Error()
+	}
+	return "", ""
+}
+
 // A negative reply after the terminating dot rejects this message. The same
 // code during MAIL or RCPT says nothing about the contents of the batch.
 type emailDataReplyError struct{ reply *textproto.Error }
@@ -749,7 +810,7 @@ func (e *emailDataReplyError) Unwrap() error { return e.reply }
 func completedEmailError(err error) error {
 	var reply *textproto.Error
 	if errors.As(err, &reply) {
-		return &emailDataReplyError{reply: reply}
+		return emailRefusalAt("message", &emailDataReplyError{reply: reply})
 	}
 	return &EmailAcceptanceUnconfirmedError{Err: err}
 }
@@ -757,14 +818,16 @@ func completedEmailError(err error) error {
 func (e *EnhancedEmailManager) sendEmailWithOptions(subject, htmlBody, textBody string, attachments []EmailAttachment, threadID string) error {
 	// Reject invalid envelope/server config before spending a rate-limit slot.
 	if _, err := e.resolveEmailAddresses(); err != nil {
-		return emailAttemptError(1, err)
+		return e.attemptError(1, err)
 	}
 	if _, err := e.smtpServerAddress(); err != nil {
-		return emailAttemptError(1, err)
+		return e.attemptError(1, err)
 	}
 
 	var lastErr error
-
+	// Direct delivery shares the rate window, never the refused recipients
+	// of another message.
+	delivery := *e
 	for attempt := 0; attempt <= e.config.MaxRetries; attempt++ {
 		if attempt > 0 {
 			delay := time.Duration(e.config.RetryDelay) * time.Second
@@ -777,7 +840,7 @@ func (e *EnhancedEmailManager) sendEmailWithOptions(subject, htmlBody, textBody 
 
 		// Check rate limit
 		if err := e.checkRateLimit(); err != nil {
-			if e.queued {
+			if e.queued() {
 				return err
 			}
 			// Direct sends have no queue row to hold; return immediately rather
@@ -786,7 +849,7 @@ func (e *EnhancedEmailManager) sendEmailWithOptions(subject, htmlBody, textBody 
 		}
 
 		// Try to send
-		err := e.sendEmailOnceWithOptions(subject, htmlBody, textBody, attachments, threadID)
+		err := delivery.sendEmailOnceWithOptions(subject, htmlBody, textBody, attachments, threadID)
 		if err == nil {
 			if attempt > 0 {
 				log.Info().
@@ -796,6 +859,14 @@ func (e *EnhancedEmailManager) sendEmailWithOptions(subject, htmlBody, textBody 
 			return nil
 		}
 
+		if someEmailRecipientsRefused(err) {
+			// The accepted addresses have their copy. Report the refused subset
+			// without describing the whole transaction as failed.
+			return err
+		}
+		if remaining := remainingEmailRecipients(err); remaining != "" {
+			delivery.recoveryRecipients = remaining
+		}
 		lastErr = err
 		log.Warn().
 			Err(err).
@@ -805,14 +876,19 @@ func (e *EnhancedEmailManager) sendEmailWithOptions(subject, htmlBody, textBody 
 
 		var unconfirmed *EmailAcceptanceUnconfirmedError
 		if errors.As(err, &unconfirmed) || !ClassifyNotificationFailureError(err).Retryable() {
-			return emailAttemptError(attempt+1, err)
+			return e.attemptError(attempt+1, err)
 		}
 	}
 
-	return emailAttemptError(e.config.MaxRetries+1, lastErr)
+	return e.attemptError(e.config.MaxRetries+1, lastErr)
 }
 
-func emailAttemptError(attempts int, err error) error {
+// Direct callers need the local retry count. A single queued transaction
+// has no way to tell whether this is the first attempt or the eighth.
+func (e *EnhancedEmailManager) attemptError(attempts int, err error) error {
+	if e.queued() {
+		return err
+	}
 	if attempts == 1 {
 		return fmt.Errorf("email failed after 1 attempt: %w", err)
 	}
@@ -837,7 +913,7 @@ func (e *EnhancedEmailManager) checkRateLimit() error {
 
 	if e.rateLimit.sentCount >= e.config.RateLimit {
 		reset := e.rateLimit.lastSent.Add(time.Minute)
-		if e.queued {
+		if e.queued() {
 			return &webhookRateHold{retryAt: reset}
 		}
 		wait := reset.Truncate(time.Second).Add(time.Second).Sub(now)
@@ -855,7 +931,8 @@ func (e *EnhancedEmailManager) sendEmailOnceWithOptions(subject, htmlBody, textB
 		return err
 	}
 
-	msg, err := buildMultipartEmailMessageWithAttachments(addresses, subject, htmlBody, textBody, attachments, threadID, time.Now())
+	id := emailMessageIdentity{threadID: threadID, queuedKey: e.queuedMessageKey}
+	msg, err := buildMultipartEmailMessageWithAttachments(addresses, subject, htmlBody, textBody, attachments, id, time.Now())
 	if err != nil {
 		return err
 	}
@@ -907,6 +984,7 @@ func (e *EnhancedEmailManager) sendViaProviderWithAddresses(msg []byte, addresse
 type EmailRecipientsRefusedError struct {
 	Recipients []string
 	Err        error
+	accepted   emailRecipientSet
 }
 
 func (e *EmailRecipientsRefusedError) Error() string {
@@ -915,14 +993,14 @@ func (e *EmailRecipientsRefusedError) Error() string {
 }
 func (e *EmailRecipientsRefusedError) Unwrap() error { return e.Err }
 
-// offerRecipients names the recipients to the server. One dead address must not
-// keep the message from everybody else, so permanent refusals are returned as
-// partial, for the caller to report once the message is sent. A temporary
-// refusal still ends the attempt before DATA, so the retry can reach every
-// recipient without duplicates.
-func offerRecipients(client *smtp.Client, recipients []string) (partial, err error) {
-	var refused []string
-	var refusal error
+// Collect only permanent RCPT refusals. No address has received a
+// message until the relay accepts the body.
+type smtpRefusals struct {
+	addresses []string
+	first     error
+}
+
+func (f *smtpRefusals) offer(client *smtp.Client, recipients []string) error {
 	for _, to := range recipients {
 		err := client.Rcpt(to)
 		if err == nil {
@@ -930,61 +1008,129 @@ func offerRecipients(client *smtp.Client, recipients []string) (partial, err err
 		}
 		err = fmt.Errorf("RCPT TO failed for %s: %w", to, err)
 		var reply *textproto.Error
-		if !errors.As(err, &reply) {
-			if refusal != nil {
-				// Some servers hang up after a refusal. The refusal is the reason.
-				return nil, refusal
-			}
-			return nil, err
+		if !errors.As(err, &reply) || ClassFromSMTPCode(reply.Code) != NotificationFailureRejected {
+			return err
 		}
-		if reply.Code < 500 {
-			return nil, err
-		}
-		refused = append(refused, to)
-		if refusal == nil {
-			refusal = err
+		f.addresses = append(f.addresses, to)
+		if f.first == nil {
+			f.first = err
 		}
 	}
-	if len(refused) == 0 {
-		return nil, nil
+	if len(f.addresses) == len(recipients) {
+		return f.first
 	}
-	if len(refused) == len(recipients) {
-		return nil, refusal
-	}
-	return FailWithClass(NotificationFailureRejected, &EmailRecipientsRefusedError{Recipients: refused, Err: refusal}), nil
+	return nil
 }
 
-// sendTLS sends email over TLS connection
-func (e *EnhancedEmailManager) sendTLS(addr string, msg []byte, addresses resolvedEmailAddresses) error {
-	tlsConfig := &tls.Config{
-		ServerName:         e.config.SMTPHost,
-		InsecureSkipVerify: e.config.SkipTLSVerify,
-	}
+// A relay can hang up immediately after refusing an address. The next
+// RCPT or DATA command discovers the disconnect. DATA has not begun, so
+// the ordinary retry can still reach everyone else without a duplicate.
+type interruptedEmailEnvelope struct {
+	cause     error
+	remaining emailRecipientSet
+}
 
-	// Use DialWithDialer with timeout
-	conn, err := e.dialSMTPTLS(addr, tlsConfig)
+func (e *interruptedEmailEnvelope) Error() string {
+	return "The mail server disconnected after refusing an address, before Pulse sent the message."
+}
+func (e *interruptedEmailEnvelope) Unwrap() error { return e.cause }
+
+func remainingEmailRecipients(err error) emailRecipientSet {
+	var interrupted *interruptedEmailEnvelope
+	if errors.As(err, &interrupted) {
+		return interrupted.remaining
+	}
+	return ""
+}
+
+func (e *EnhancedEmailManager) beforeEmailBody(recipients []string, refused smtpRefusals, err error) error {
+	if refused.first == nil || ClassifyNotificationFailureError(err) != NotificationFailureConnectivity {
+		return err
+	}
+	if !e.queued() && e.config.MaxRetries == 0 {
+		// A manual test reports the refused address without a second connection.
+		return emailRefusalAt("recipient", refused.first)
+	}
+	return &interruptedEmailEnvelope{cause: err, remaining: e.recoveryRecipients.afterRefusals(recipients, refused.addresses)}
+}
+
+func (e *EnhancedEmailManager) dialSMTPTransport(addr string, implicitTLS bool) (net.Conn, error) {
+	if implicitTLS {
+		conn, err := e.dialSMTPTLS(addr, &tls.Config{
+			ServerName:         e.config.SMTPHost,
+			InsecureSkipVerify: e.config.SkipTLSVerify,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("TLS dial failed: %w", err)
+		}
+		return conn, nil
+	}
+	conn, err := e.dialSMTP(addr)
 	if err != nil {
-		return fmt.Errorf("TLS dial failed: %w", err)
+		return nil, fmt.Errorf("TCP dial failed: %w", err)
+	}
+	return conn, nil
+}
+
+// initSMTPClient takes ownership of conn and runs deadline, EHLO, optional
+// STARTTLS, and authentication so delivery and connection tests share one path.
+func (e *EnhancedEmailManager) initSMTPClient(conn net.Conn, startTLS bool) (*smtp.Client, error) {
+	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("failed to set connection deadline: %w", err)
+	}
+	client, err := smtp.NewClient(conn, e.config.SMTPHost)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("SMTP client creation failed: %w", err)
+	}
+	if err = client.Hello(e.ehloHostname()); err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("SMTP EHLO failed: %w", err)
+	}
+	if startTLS {
+		if err = client.StartTLS(&tls.Config{
+			ServerName:         e.config.SMTPHost,
+			InsecureSkipVerify: e.config.SkipTLSVerify,
+		}); err != nil {
+			_ = client.Close()
+			return nil, fmt.Errorf("STARTTLS failed: %w", err)
+		}
+	}
+	auth, err := e.negotiateAuth(client)
+	if err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("SMTP auth negotiation failed: %w", err)
+	}
+	if auth != nil {
+		if err = client.Auth(auth); err != nil {
+			_ = client.Close()
+			return nil, fmt.Errorf("SMTP auth failed: %w", err)
+		}
+	}
+	return client, nil
+}
+
+func (e *EnhancedEmailManager) sendTLS(addr string, msg []byte, addresses resolvedEmailAddresses) error {
+	conn, err := e.dialSMTPTransport(addr, true)
+	if err != nil {
+		return err
 	}
 	return e.sendSMTPTransaction(conn, false, msg, addresses)
 }
 
-// sendStartTLS sends email using STARTTLS
 func (e *EnhancedEmailManager) sendStartTLS(addr string, msg []byte, addresses resolvedEmailAddresses) error {
-	// Use DialTimeout to prevent hanging on unreachable servers
-	conn, err := e.dialSMTP(addr)
+	conn, err := e.dialSMTPTransport(addr, false)
 	if err != nil {
-		return fmt.Errorf("TCP dial failed: %w", err)
+		return err
 	}
 	return e.sendSMTPTransaction(conn, true, msg, addresses)
 }
 
-// sendPlain sends email over plain SMTP connection with timeout
 func (e *EnhancedEmailManager) sendPlain(addr string, msg []byte, addresses resolvedEmailAddresses) error {
-	// Use DialTimeout to prevent hanging on unreachable servers
-	conn, err := e.dialSMTP(addr)
+	conn, err := e.dialSMTPTransport(addr, false)
 	if err != nil {
-		return fmt.Errorf("TCP dial failed: %w", err)
+		return err
 	}
 	return e.sendSMTPTransaction(conn, false, msg, addresses)
 }
@@ -992,14 +1138,9 @@ func (e *EnhancedEmailManager) sendPlain(addr string, msg []byte, addresses reso
 // sendSMTPTransaction owns conn. On all three transports the final DATA
 // reply settles the transaction, including partial recipient acceptance.
 func (e *EnhancedEmailManager) sendSMTPTransaction(conn net.Conn, startTLS bool, msg []byte, addresses resolvedEmailAddresses) error {
-	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("failed to set connection deadline: %w", err)
-	}
-	client, err := smtp.NewClient(conn, e.config.SMTPHost)
+	client, err := e.initSMTPClient(conn, startTLS)
 	if err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("SMTP client creation failed: %w", err)
+		return err
 	}
 	accepted := false
 	defer func() {
@@ -1010,40 +1151,20 @@ func (e *EnhancedEmailManager) sendSMTPTransaction(conn net.Conn, startTLS bool,
 		}
 	}()
 
-	if err = client.Hello(e.ehloHostname()); err != nil {
-		return fmt.Errorf("SMTP EHLO failed: %w", err)
-	}
-	if startTLS {
-		if err = client.StartTLS(&tls.Config{
-			ServerName:         e.config.SMTPHost,
-			InsecureSkipVerify: e.config.SkipTLSVerify,
-		}); err != nil {
-			return fmt.Errorf("STARTTLS failed: %w", err)
-		}
-	}
-
-	auth, err := e.negotiateAuth(client)
-	if err != nil {
-		return fmt.Errorf("SMTP auth negotiation failed: %w", err)
-	}
-	if auth != nil {
-		if err = client.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP auth failed: %w", err)
-		}
-	}
-
 	if err = client.Mail(addresses.from.Address); err != nil {
-		return fmt.Errorf("MAIL FROM failed: %w", err)
+		return emailRefusalAt("sender", fmt.Errorf("MAIL FROM failed: %w", err))
 	}
 
-	partial, err := offerRecipients(client, envelopeRecipients(addresses.to))
-	if err != nil {
-		return err
+	recipients := envelopeRecipients(addresses.to)
+	var refused smtpRefusals
+	if err := refused.offer(client, recipients); err != nil {
+		return e.beforeEmailBody(recipients, refused, emailRefusalAt("recipient", err))
 	}
 
 	w, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("DATA command failed: %w", err)
+		failure := emailRefusalAt("message", fmt.Errorf("DATA command failed: %w", err))
+		return e.beforeEmailBody(recipients, refused, failure)
 	}
 
 	_, err = w.Write(msg)
@@ -1053,11 +1174,22 @@ func (e *EnhancedEmailManager) sendSMTPTransaction(conn net.Conn, startTLS bool,
 
 	err = w.Close()
 	if err != nil {
-		return fmt.Errorf("message close failed: %w", completedEmailError(err))
+		return completedEmailError(err)
 	}
 
 	accepted = true
-	return partial
+	if len(addresses.refused) == 0 && refused.first == nil {
+		log.Info().Int("recipientCount", len(addresses.to)).Msg("email notification sent successfully")
+		return nil
+	}
+	if refused.first == nil {
+		refused.first = errors.New("recipient refused on an earlier attempt")
+	}
+	return FailWithClass(NotificationFailureRejected, &EmailRecipientsRefusedError{
+		Recipients: append(addresses.refused, refused.addresses...),
+		Err:        refused.first,
+		accepted:   e.recoveryRecipients.afterRefusals(recipients, refused.addresses).asReceipt(),
+	})
 }
 
 // Limit both the number of sessions kept for a courtesy reply and their
@@ -1089,61 +1221,14 @@ func (e *EnhancedEmailManager) TestConnection() error {
 	if err != nil {
 		return err
 	}
-
-	// Try to connect
-	var conn net.Conn
-
-	if e.usesImplicitTLS() {
-		tlsConfig := &tls.Config{
-			ServerName:         e.config.SMTPHost,
-			InsecureSkipVerify: e.config.SkipTLSVerify,
-		}
-		conn, err = e.dialSMTPTLS(addr, tlsConfig)
-	} else {
-		conn, err = e.dialSMTP(addr)
-	}
-
+	conn, err := e.dialSMTPTransport(addr, e.usesImplicitTLS())
 	if err != nil {
-		return fmt.Errorf("connection failed: %w", err)
+		return err
 	}
-	defer conn.Close()
-
-	// Bound handshake/auth commands so TestConnection cannot hang indefinitely.
-	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		return fmt.Errorf("failed to set connection deadline: %w", err)
-	}
-
-	client, err := smtp.NewClient(conn, e.config.SMTPHost)
+	client, err := e.initSMTPClient(conn, e.config.StartTLS && !e.usesImplicitTLS())
 	if err != nil {
-		return fmt.Errorf("SMTP handshake failed: %w", err)
+		return err
 	}
 	defer client.Close()
-
-	if err = client.Hello(e.ehloHostname()); err != nil {
-		return fmt.Errorf("SMTP EHLO failed: %w", err)
-	}
-
-	// Test STARTTLS if configured
-	if e.config.StartTLS && !e.usesImplicitTLS() {
-		tlsConfig := &tls.Config{
-			ServerName:         e.config.SMTPHost,
-			InsecureSkipVerify: e.config.SkipTLSVerify,
-		}
-		if err = client.StartTLS(tlsConfig); err != nil {
-			return fmt.Errorf("STARTTLS failed: %w", err)
-		}
-	}
-
-	// Test authentication if configured
-	auth, authErr := e.negotiateAuth(client)
-	if authErr != nil {
-		return fmt.Errorf("auth negotiation failed: %w", authErr)
-	}
-	if auth != nil {
-		if err = client.Auth(auth); err != nil {
-			return fmt.Errorf("authentication failed: %w", err)
-		}
-	}
-
 	return client.Quit()
 }

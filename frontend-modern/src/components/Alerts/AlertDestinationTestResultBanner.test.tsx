@@ -45,6 +45,33 @@ describe('AlertDestinationTestResultBanner', () => {
     );
   });
 
+  it('says how to allow a receiver on the home network', () => {
+    const blocked = {
+      status: 'error' as const,
+      message:
+        'webhook URL validation failed: webhook URL resolves to private IP 192.168.1.20; private networks are not allowed by default.',
+      failureClass: 'configuration' as const,
+    };
+    render(() => <AlertDestinationTestResultBanner destinationType="webhook" result={blocked} />);
+    const banner = screen.getByRole('alert');
+    expect(banner).toHaveTextContent('Private address blocked');
+    expect(banner).toHaveTextContent('add 192.168.1.20 to the allowed private IP ranges');
+    expect(banner).not.toHaveTextContent('Check the address and required fields');
+    const link = screen.getByRole('link', { name: 'Open network settings' });
+    expect(link).toHaveAttribute('href', '/settings/system-network');
+    expect(link).toHaveAttribute('target', '_blank');
+    cleanup();
+
+    render(() => (
+      <AlertDestinationTestResultBanner
+        destinationType="webhook"
+        result={{ ...blocked, message: 'webhook URL is required' }}
+      />
+    ));
+    expect(screen.getByRole('alert')).toHaveTextContent('Configuration problem');
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
   it.each(['webhook', 'apprise'] as const)('confirms a %s test in one line', (type) => {
     render(() => (
       <AlertDestinationTestResultBanner
@@ -94,7 +121,7 @@ describe('AlertDestinationTestResultBanner', () => {
     expect(screen.queryByText(ALERT_DESTINATION_TEST_PASSED_LABEL)).toBeNull();
   });
 
-  it('renders classified failure guidance, Not retried badge, stale edit note, and technical details', () => {
+  it('keeps the cause and action visible and the retry policy with the server response', () => {
     render(() => (
       <AlertDestinationTestResultBanner
         destinationType="email"
@@ -113,7 +140,7 @@ describe('AlertDestinationTestResultBanner', () => {
     expect(banner.getAttribute('data-test-status')).toBe('error');
     expect(screen.getByText(ALERT_DESTINATION_TEST_FAILED_LABEL)).toBeTruthy();
     expect(screen.getByText('Authentication failure')).toBeTruthy();
-    expect(screen.getByText('Not retried')).toBeTruthy();
+    expect(screen.getByText('Not retried')).not.toBeVisible();
     expect(screen.getByText(/Check the login, token and permissions/)).toBeTruthy();
     expect(screen.getByText(ALERT_DESTINATION_TEST_STALE_NOTE)).toBeTruthy();
     expect(screen.getByText(ALERT_DESTINATION_TEST_DETAILS_LABEL)).toBeTruthy();
@@ -121,6 +148,28 @@ describe('AlertDestinationTestResultBanner', () => {
     expect(detail.open).toBe(false);
     expect(detail).toHaveTextContent('535 5.7.8 Error: authentication failed');
     expect(detail).toHaveTextContent('Authentication failed: check username and password');
+    detail.open = true;
+    expect(screen.getByText('Not retried')).toBeVisible();
+  });
+
+  it('shows the refused sender as the single test heading', () => {
+    render(() => (
+      <AlertDestinationTestResultBanner
+        destinationType="email"
+        result={{
+          status: 'error',
+          message: '550 Check the recipient address',
+          failureClass: 'rejected',
+          emailRefusal: 'sender',
+        }}
+      />
+    ));
+    const banner = screen.getByRole('alert');
+    expect(screen.getByText('Sender refused')).toBeVisible();
+    expect(screen.getByText('Use a From address this mail server allows.')).toBeVisible();
+    expect(banner).not.toHaveTextContent(/Test failed|Rejected by destination|size limit/);
+    expect(screen.getByText(/550 Check the recipient/)).not.toBeVisible();
+    expect(banner.querySelectorAll('p')).toHaveLength(1);
   });
 
   it('gives a refused email one mail-specific action and keeps the SMTP error in details', () => {
@@ -136,12 +185,56 @@ describe('AlertDestinationTestResultBanner', () => {
     ));
 
     const banner = screen.getByRole('alert');
-    expect(banner).toHaveTextContent(
-      'Check the recipient address and the mail server’s message size limit.',
-    );
+    expect(banner).toHaveTextContent('Check the sender, recipients and message size limit.');
     expect(banner).not.toHaveTextContent(/URL|HTTP|template/);
     expect(banner.querySelector('details pre')).toHaveTextContent('SMTP 552');
     expect(banner.querySelectorAll('p')).toHaveLength(1);
+  });
+
+  it('points to refused addresses without claiming the whole test failed', () => {
+    render(() => (
+      <AlertDestinationTestResultBanner
+        destinationType="email"
+        result={{
+          status: 'error',
+          message: 'The mail server accepted the test for only some recipients.',
+          detail: '550 gone@example.test',
+          failureClass: 'rejected',
+          someRecipientsRefused: true,
+        }}
+      />
+    ));
+    expect(screen.getByText('Sent to some')).toBeVisible();
+    expect(screen.queryByText('Test failed')).toBeNull();
+    expect(screen.queryByText(/size limit/)).toBeNull();
+    expect(screen.queryByText(/accepted the test for only some recipients/)).toBeNull();
+    expect(screen.getByText('Check the refused addresses in Technical details.')).toBeVisible();
+    const addresses = screen.getByText(/550 gone@example.test/);
+    expect(addresses).not.toBeVisible();
+    const details = addresses.closest('details')!;
+    details.open = true;
+    expect(addresses).toBeVisible();
+  });
+
+  it('gives one concrete check when the mail service refused the connection', () => {
+    render(() => (
+      <AlertDestinationTestResultBanner
+        destinationType="email"
+        result={{
+          status: 'error',
+          message: 'Cannot connect.',
+          failureClass: 'connectivity',
+          connectionIssue: 'refused',
+        }}
+      />
+    ));
+    expect(screen.getByText('Connection refused')).toBeVisible();
+    expect(
+      screen.getByText('Check that the service is running on the configured port.'),
+    ).toBeVisible();
+    expect(screen.queryByText(/look for the message/i)).toBeNull();
+    expect(screen.queryByText('Connectivity failure')).toBeNull();
+    expect(screen.getByText('Cannot connect.')).not.toBeVisible();
   });
 
   it('omits Not retried for retryable failure classes and omits guidance for unclassified failures', () => {

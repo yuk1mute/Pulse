@@ -793,7 +793,7 @@ describe('AgentsMachinesTable', () => {
     expect(screen.getByText('8.00 KB/s')).toBeInTheDocument();
     expect(screen.getByTestId('agent-machine-gpu-bar')).toHaveAttribute('data-value', '67');
     expect(
-      screen.getByTitle('NVIDIA RTX A6000: 67% load, 12.0 GB / 48.0 GB VRAM, 71 °C'),
+      screen.getByTitle('NVIDIA RTX A6000: 67% load, 12.0 GB / 48.0 GB VRAM, 71°C'),
     ).toBeInTheDocument();
 
     expect(screen.queryByRole('button', { name: 'Sort by IP' })).not.toBeInTheDocument();
@@ -1708,6 +1708,41 @@ describe('AgentsMachinesTable', () => {
     ).toEqual(['zulu', 'alpha']);
   });
 
+  it('names the compact memory sort and activates the whole header once per click', async () => {
+    vi.stubGlobal('innerWidth', 393);
+    const { container } = render(() => (
+      <AgentsMachinesTable
+        resources={[
+          resource({ id: 'alpha', memory: { current: 10 } }),
+          resource({ id: 'zulu', memory: { current: 80 } }),
+        ]}
+        emptyIcon={emptyIcon}
+        emptyTitle="No machines"
+        emptyDescription="Install Pulse Agent."
+      />
+    ));
+
+    const button = screen.getByRole('button', { name: 'Sort by Mem (Memory)' });
+    const header = button.closest('th')!;
+    const first = () => container.querySelector('[data-agents-machine-row]');
+    expect(button).toHaveTextContent('Mem');
+    expect(button).toHaveClass('w-full', 'justify-center');
+    for (const child of button.children) expect(child).toHaveClass('pointer-events-none');
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-sort', 'descending');
+    expect(first()).toHaveAttribute('data-agents-machine-row', 'zulu');
+
+    button.focus();
+    fireEvent.click(button);
+    expect(header).toHaveAttribute('aria-sort', 'ascending');
+    expect(first()).toHaveAttribute('data-agents-machine-row', 'alpha');
+    vi.stubGlobal('innerWidth', 900);
+    fireEvent.resize(window);
+    await waitFor(() => expect(button).toHaveAccessibleName('Sort by Memory'));
+    expect(button).toHaveFocus();
+    expect(button).toHaveTextContent('Memory');
+  });
+
   it('keeps deep identity columns available through the column picker', async () => {
     render(() => (
       <AgentsMachinesTable
@@ -1850,6 +1885,92 @@ describe('AgentsMachinesTable', () => {
     // 61°C is below the default critical level, so the red text comes from
     // the configured thresholds.
     expect(within(trigger).getByText('61°C')).toHaveClass('text-red-700', 'dark:text-red-300');
+  });
+
+  it('holds open temperature and diskTemperature alert tone on cooling machine readings', async () => {
+    setActiveAlerts({
+      cpuTemp: agentAlert('cpuTemp', 'agent:cooling-cpu', {
+        type: 'temperature',
+        level: 'warning',
+        message: 'CPU temperature is 72°C (recovering)',
+        value: 72,
+        threshold: 80,
+      }),
+      diskTemp: agentAlert('diskTemp', 'agent:cooling-disk/disk_temp:dev-sda', {
+        type: 'diskTemperature',
+        level: 'critical',
+        resourceName: '/dev/sda',
+        message: 'Disk /dev/sda temperature is 48°C (recovering)',
+        value: 48,
+        threshold: 55,
+      }),
+      ackedTemp: agentAlert('ackedTemp', 'agent:acked-cpu', {
+        type: 'temperature',
+        level: 'critical',
+        message: 'CPU temperature is 72°C',
+        value: 72,
+        threshold: 80,
+        acknowledged: true,
+      }),
+    });
+    const { container } = render(() => (
+      <AgentsMachinesTable
+        resources={[
+          resource({
+            id: 'agent:cooling-cpu',
+            name: 'Cooling CPU',
+            agent: {
+              agentId: 'cooling-cpu',
+              sensors: { temperatureCelsius: { 'cpu.package': 72 } },
+            },
+          }),
+          resource({
+            id: 'agent:cooling-disk',
+            name: 'Cooling Disk',
+            agent: {
+              agentId: 'cooling-disk',
+              sensors: {
+                smart: [{ device: '/dev/sda', model: 'Archive HDD', temperature: 48 }],
+              },
+            },
+          }),
+          resource({
+            id: 'agent:acked-cpu',
+            name: 'Acked CPU',
+            agent: {
+              agentId: 'acked-cpu',
+              sensors: { temperatureCelsius: { 'cpu.package': 72 } },
+            },
+          }),
+        ]}
+        emptyIcon={emptyIcon}
+        emptyTitle="No machines"
+        emptyDescription="Install Pulse Agent."
+      />
+    ));
+
+    await openMachineColumnPicker();
+    await fireEvent.click(screen.getByLabelText('Temp'));
+
+    const cpuTrigger = container.querySelector(
+      '[data-agents-machine-row="agent:cooling-cpu"] [data-agent-machine-temperature-trigger="true"]',
+    ) as HTMLElement;
+    const diskTrigger = container.querySelector(
+      '[data-agents-machine-row="agent:cooling-disk"] [data-agent-machine-temperature-trigger="true"]',
+    ) as HTMLElement;
+    const ackedTrigger = container.querySelector(
+      '[data-agents-machine-row="agent:acked-cpu"] [data-agent-machine-temperature-trigger="true"]',
+    ) as HTMLElement;
+
+    expect(within(cpuTrigger).getByText('72°C')).toHaveClass(
+      'text-amber-700',
+      'dark:text-amber-300',
+    );
+    expect(within(diskTrigger).getByText('48°C')).toHaveClass('text-red-700', 'dark:text-red-300');
+    expect(within(ackedTrigger).getByText('72°C')).toHaveClass(
+      'text-green-700',
+      'dark:text-green-300',
+    );
   });
 
   it('shows a retained disk temperature as last known, never as a current reading', async () => {
@@ -1998,6 +2119,7 @@ describe('AgentsMachinesTable', () => {
     await openMachineColumnPicker();
     await fireEvent.click(screen.getByLabelText('Temp'));
     await fireEvent.click(screen.getByLabelText('Uptime'));
+    expect(screen.getByRole('button', { name: 'Sort by Up (Uptime)' })).toHaveTextContent('Up');
 
     const cells = (id: string) => {
       const row = container.querySelector(`[data-agents-machine-row="${id}"]`) as HTMLElement;

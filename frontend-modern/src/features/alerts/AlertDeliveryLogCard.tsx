@@ -12,8 +12,8 @@ import type { AlertEvent } from '@/types/api';
 import {
   compareDeliveryFailureClasses,
   getAlertDeliveryLogFailureClassGuidance,
+  getAlertDeliveryLogDiagnosis,
   getAlertDeliveryLogFailureClassLabel,
-  getAlertDeliveryLogNextStep,
   getAlertDeliveryLogOutcomeLabel,
   getAlertDestinationsDeliveryLogDescription,
   getAlertDestinationsDeliveryLogEmpty,
@@ -23,7 +23,9 @@ import {
   getAlertDestinationsHeldEventsLoading,
   getAlertDestinationsHeldEventsUnavailable,
   getAlertDestinationsDeliveryRefreshLabel,
+  isPartialEmailDelivery,
   isUnretriedDeliveryFailure,
+  PARTIAL_EMAIL_LABEL,
 } from '@/utils/alertDestinationsPresentation';
 import { formatRelativeTime } from '@/utils/format';
 import { useRelativeTimeNow } from '@/utils/relativeTimeClock';
@@ -90,13 +92,16 @@ const DELIVERY_LOG_FILTER_LABELS: Record<DeliveryLogFilter, string> = {
 
 const classifyDeliveryLogRow = (row: DeliveryLogRow): Exclude<DeliveryLogFilter, 'all'> => {
   if (row.kind === 'held') return 'held';
+  if (isPartialEmailDelivery(row.entry)) return 'problems';
   if (row.entry.outcome === 'sent') return 'sent';
   if (row.entry.outcome === 'cancelled') return 'cancelled';
   return 'problems';
 };
 
 const isCurrentFailure = (entry: NotificationDeliveryLogEntry) =>
-  !entry.success && entry.outcome !== 'cancelled' && !entry.followUp;
+  (!entry.success || isPartialEmailDelivery(entry)) &&
+  entry.outcome !== 'cancelled' &&
+  !entry.followUp;
 
 const isValidDeliveryTimestamp = (value?: string): boolean => {
   if (!value || value.trim().startsWith('0001-')) return false;
@@ -193,8 +198,11 @@ const outcomeBadgeClasses: Record<NotificationDeliveryLogEntry['outcome'], strin
   cancelled: 'bg-surface-alt text-muted',
 };
 
-const resourceAndTypeLabel = (resource: string, alertType?: string): string =>
-  alertType ? `${resource} (${alertTypeDisplayLabel(alertType)})` : resource;
+const resourceAndTypeLabel = (resource: string, alertType?: string): string => {
+  // The rehearsal has no real resource. Its type already identifies the sample.
+  if (alertType === 'notification-rehearsal') return 'Delivery rehearsal';
+  return alertType ? `${resource} (${alertTypeDisplayLabel(alertType)})` : resource;
+};
 
 export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
   const titleId = createUniqueId();
@@ -307,13 +315,11 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
     return alert ? resourceAndTypeLabel(alert.resourceName, alert.type) : alertId;
   };
 
-  const alertSummary = (entry: NotificationDeliveryLogEntry): string => {
+  const firstAlertLabel = (entry: NotificationDeliveryLogEntry): string => {
     if (entry.alertIds.length === 0) {
       return entry.alertCount === 1 ? '1 alert' : `${entry.alertCount} alerts`;
     }
-    const [first, ...rest] = entry.alertIds;
-    const label = alertLabel(entry, first);
-    return rest.length > 0 ? `${label} +${rest.length} more` : label;
+    return alertLabel(entry, entry.alertIds[0]);
   };
 
   const entries = () => (props.unavailable ? [] : (props.log?.entries ?? []));
@@ -490,16 +496,26 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
     }
     return visible.concat(history);
   });
-  // Collapse repeated advice only within a run of matching, visible failures.
-  // A filter, a held row or destination-specific advice starts a new run.
-  const nextStep = (row: DeliveryLogRow | undefined) => {
-    if (!row || row.kind !== 'attempt' || !isCurrentFailure(row.entry)) return null;
-    const { failureClass, errorMessage, type } = row.entry;
+  const nextStep = (row: DeliveryLogRow) => {
+    if (row.kind !== 'attempt' || !isCurrentFailure(row.entry)) return null;
+    const { failureClass, errorMessage } = row.entry;
     if (!failureClass && !errorMessage) return null;
     return resolveDestination(row.entry).status === 'removed'
       ? 'This webhook was removed. A retry would use the old address.'
-      : getAlertDeliveryLogNextStep(failureClass ?? 'unknown', type);
+      : getAlertDeliveryLogDiagnosis(row.entry).step;
   };
+  // A successful recovery between two partial sends needs no instruction
+  // of its own. Show each distinct correction on its first visible row.
+  const instructions = createMemo(() => {
+    const seen = new Set<string>();
+    return visibleRows().map((row) => {
+      const text = nextStep(row);
+      if (!text) return null;
+      const repeated = seen.has(text);
+      seen.add(text);
+      return { text, repeated };
+    });
+  });
   const causeNeedingAttention = createMemo(() => {
     const cause = selectedFailureClass();
     // The unconfirmed help points users to this log. Each destination here
@@ -509,6 +525,9 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
       (row) =>
         row.kind === 'attempt' &&
         isCurrentFailure(row.entry) &&
+        !row.entry.connectionIssue &&
+        !row.entry.emailRefusal &&
+        !isPartialEmailDelivery(row.entry) &&
         resolveDestination(row.entry).status !== 'removed',
     )
       ? cause
@@ -539,10 +558,10 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
       role="region"
       aria-labelledby={titleId}
       tabIndex={-1}
-      padding="sm"
-      class="scroll-mt-24 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 sm:p-4"
+      padding="none"
+      class="scroll-mt-24 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
     >
-      <div class="flex flex-col gap-3">
+      <div class="flex flex-col gap-3 p-2 sm:p-4">
         <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
           <h3 id={titleId} class="text-sm font-semibold text-base-content">
             {getAlertDestinationsDeliveryLogTitle()}
@@ -711,7 +730,7 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
             <ul
               tabIndex={0}
               aria-labelledby={titleId}
-              class="max-h-96 divide-y divide-border overflow-y-auto rounded-sm focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
+              class="-mx-1 max-h-96 scroll-py-1 divide-y divide-border overflow-y-auto rounded-sm px-1 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
             >
               <For each={visibleRows()}>
                 {(row, index) => {
@@ -748,12 +767,13 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
                   const [expanded, setExpanded] = createSignal(false);
                   const { followUp, outcome, failureClass, errorMessage } = row.entry;
                   const activeFailure = isCurrentFailure(row.entry);
+                  const partial = isPartialEmailDelivery(row.entry);
                   const notRetried =
                     activeFailure &&
                     (outcome === 'failed' || outcome === 'dead_letter') &&
                     isUnretriedDeliveryFailure(row.entry);
                   const badge =
-                    followUp === 'requeued'
+                    partial || followUp === 'requeued'
                       ? 'retry'
                       : followUp === 'sent'
                         ? 'sent'
@@ -761,10 +781,8 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
                           ? 'cancelled'
                           : outcome;
                   const destination = () => resolveDestination(row.entry);
-                  const step = createMemo(() => nextStep(row));
-                  const repeated = createMemo(() =>
-                    Boolean(step() && nextStep(visibleRows()[index() - 1]) === step()),
-                  );
+                  const step = () => instructions()[index()]?.text;
+                  const repeated = () => instructions()[index()]?.repeated;
                   const jumpTarget = () =>
                     activeFailure && props.onJumpToDestination ? destination().target : null;
                   return (
@@ -775,7 +793,11 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
                         >
                           <Show
                             when={notRetried}
-                            fallback={getAlertDeliveryLogOutcomeLabel(outcome, followUp)}
+                            fallback={
+                              partial
+                                ? PARTIAL_EMAIL_LABEL
+                                : getAlertDeliveryLogOutcomeLabel(outcome, followUp)
+                            }
                           >
                             <span data-testid="delivery-log-not-retried">Not retried</span>
                           </Show>
@@ -811,7 +833,7 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
                               class="min-w-0 [overflow-wrap:anywhere] text-sm text-muted"
                               title={row.entry.alertIds.join(', ')}
                             >
-                              {alertSummary(row.entry)}
+                              {firstAlertLabel(row.entry)}
                             </span>
                           }
                         >
@@ -819,13 +841,16 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
                             type="button"
                             aria-expanded={expanded()}
                             aria-controls={batchId}
-                            class="min-w-0 [overflow-wrap:anywhere] rounded-xs text-left text-sm text-muted underline decoration-border underline-offset-2 transition hover:text-base-content hover:decoration-current focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500"
+                            class="inline-flex min-w-0 max-w-full items-baseline gap-1 rounded-xs text-left text-sm text-muted underline decoration-border underline-offset-2 transition hover:text-base-content hover:decoration-current focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500"
                             onClick={() => setExpanded((value) => !value)}
                           >
-                            {alertSummary(row.entry)}
+                            <span class="truncate">{firstAlertLabel(row.entry)}</span>
+                            <span class="shrink-0 whitespace-nowrap">
+                              +{row.entry.alertIds.length - 1} more
+                            </span>
                           </button>
                         </Show>
-                        <Show when={!row.entry.success && row.entry.attempts > 1}>
+                        <Show when={row.entry.attempts > 1}>
                           <span class="shrink-0 text-xs tabular-nums text-muted">
                             {row.entry.attempts} attempts
                           </span>
@@ -848,20 +873,20 @@ export function AlertDeliveryLogCard(props: AlertDeliveryLogCardProps) {
                       </Show>
                       <Show when={failureClass || errorMessage || jumpTarget()}>
                         <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                          <Show when={!row.entry.success && (failureClass || errorMessage)}>
+                          <Show
+                            when={partial || (!row.entry.success && (failureClass || errorMessage))}
+                          >
                             <div class="min-w-0 flex-[1_1_18rem] text-xs leading-5 text-muted">
-                              <Show when={failureClass}>
-                                {(cause) => (
-                                  <span
-                                    class={
-                                      activeFailure
-                                        ? 'font-medium text-red-700 dark:text-red-300'
-                                        : 'font-medium'
-                                    }
-                                  >
-                                    {getAlertDeliveryLogFailureClassLabel(cause(), followUp)}
-                                  </span>
-                                )}
+                              <Show when={!partial && failureClass}>
+                                <span
+                                  class={
+                                    activeFailure
+                                      ? 'font-medium text-red-700 dark:text-red-300'
+                                      : 'font-medium'
+                                  }
+                                >
+                                  {getAlertDeliveryLogDiagnosis(row.entry).label}
+                                </span>
                               </Show>
                               <Show when={step() && !repeated()}>
                                 <span

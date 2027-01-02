@@ -20,10 +20,12 @@ import { getSimpleStatusIndicator } from '@/utils/status';
 import { getAlertsForUnifiedResource } from '@/utils/alerts';
 import {
   describeHostRowStatus,
+  getHostOpenTemperatureAlertSeverity,
   getHostRowAlertPresentation,
 } from '@/features/platformPage/hostRowAlerts';
 import { useWebSocket } from '@/contexts/appRuntime';
 import { useAlertsActivation } from '@/stores/alertsActivation';
+import { resolveHostFilesystemDiskThresholds } from '@/utils/resourceThresholds';
 import { hostOverrideIdCandidates } from '@/features/alerts/alertOverridesModel';
 import { asTrimmedString } from '@/utils/stringUtils';
 import { getFullestDiskPercent } from '@/utils/filesystemByteUsage';
@@ -509,7 +511,20 @@ export const DockerHostsTable: Component<{
                     const memoryThresholds = () =>
                       alertsActivation.getMetricThresholds('agent', 'memory', alertResourceIds());
                     const diskThresholds = () =>
-                      alertsActivation.getMetricThresholds('agent', 'disk', alertResourceIds());
+                      typeof alertsActivation.config === 'function'
+                        ? (disk: Disk) =>
+                            resolveHostFilesystemDiskThresholds(
+                              alertsActivation.config(),
+                              alertResourceIds(),
+                              disk,
+                            )
+                        : alertsActivation.getMetricThresholds('agent', 'disk', alertResourceIds());
+                    const temperatureThresholds = () =>
+                      alertsActivation.getMetricThresholds(
+                        'node',
+                        'temperature',
+                        alertResourceIds(),
+                      );
                     const cpuPercent = () => percentFromMetric(host.cpu);
                     const memoryUsed = () => memoryUsedFor(host);
                     const memoryTotal = () => memoryTotalFor(host);
@@ -534,13 +549,14 @@ export const DockerHostsTable: Component<{
                     // The same open alerts the host's drawer lists: Docker alerts
                     // are keyed on the Docker host id and carry the hostname, so
                     // matching the row's id or display name finds none of them.
-                    const hostAlert = createMemo(() =>
-                      getHostRowAlertPresentation(
-                        host,
-                        getAlertsForUnifiedResource(host, activeAlerts, alertsEnabled()),
-                        now,
-                      ),
+                    const hostAlerts = createMemo(() =>
+                      getAlertsForUnifiedResource(host, activeAlerts, alertsEnabled()),
                     );
+                    const hostAlert = createMemo(() =>
+                      getHostRowAlertPresentation(host, hostAlerts(), now),
+                    );
+                    const temperatureAlertSeverity = () =>
+                      getHostOpenTemperatureAlertSeverity(host, hostAlerts());
                     // Metrics from a host whose Docker or agent collector stopped
                     // reporting or errored are its last values, not live readings;
                     // mark the row and dim its retained metrics instead of showing
@@ -733,7 +749,19 @@ export const DockerHostsTable: Component<{
                               value={temperature()}
                             >
                               <span class={staleMetricClass()}>
-                                <PlatformTableTemperatureValue value={temperature()} />
+                                <PlatformTableTemperatureValue
+                                  value={temperature()}
+                                  thresholds={
+                                    staleNotice() || !canRenderMetrics()
+                                      ? undefined
+                                      : temperatureThresholds()
+                                  }
+                                  alertSeverity={
+                                    staleNotice() || !canRenderMetrics()
+                                      ? null
+                                      : temperatureAlertSeverity()
+                                  }
+                                />
                               </span>
                             </DockerRowHistoryMetric>
                           </TableCell>

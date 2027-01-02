@@ -454,6 +454,16 @@ unchanged numeric selection, source isolation and no-extra-History-read
 behaviour. Browser comparisons are source/render acceptance, not native CPU,
 RSS, backup safety or installed relief measurements.
 
+### Turned-off guest agent readings do less work (29 December 2026)
+
+With `disableGuestAgentReads` on (`Pulse#2439`) a poll makes no guest agent request
+and no substitute call. Poll cadence and request counts are unchanged
+while the choice is off. Proof: `TestDisabledGuestAgentReadsSendNothingToTheGuest`.
+
+The guest drawer and backup shield explain the opt-out using the status in
+the current VM row. Neither starts diagnostics nor reads the connection list.
+See `GuestDrawerOverview.agent-state.test.tsx`.
+
 ### Guest read-state display does not start another read
 
 The existing workload drawer's guest-read state and backup precaution derive
@@ -869,9 +879,7 @@ unchanged.
 36. `frontend-modern/src/components/Workloads/EnhancedCPUBar.tsx`
 37. `frontend-modern/src/components/Workloads/enhancedCpuBarModel.ts`
 38. `frontend-modern/src/components/Workloads/useEnhancedCPUBarState.ts`
-39. `frontend-modern/src/components/Workloads/DiskList.tsx`
-40. `frontend-modern/src/components/Workloads/diskListModel.ts`
-41. `frontend-modern/src/components/Workloads/useDiskListState.ts`
+39. `frontend-modern/src/components/Workloads/diskListModel.ts`
 42. `frontend-modern/src/components/Workloads/GuestRow.tsx`
 43. `frontend-modern/src/components/Workloads/GuestRowCells.tsx`
 44. `frontend-modern/src/components/Workloads/guestRowModel.tsx`
@@ -1738,7 +1746,7 @@ the group for each container. Release builds keep the existing inventory.
     shared freshness presentation as the workload row. Drawer-local 7-day,
     30-day, or other fixed color cutoffs are forbidden because they can
     contradict both user policy and the table beside the drawer.
-12. Extend workload disk-list derivations and fallback runtime wiring through `frontend-modern/src/components/Workloads/diskListModel.ts` and `frontend-modern/src/components/Workloads/useDiskListState.ts` rather than rebuilding usage math, progress-state mapping, or tooltip fallback logic inside `frontend-modern/src/components/Workloads/DiskList.tsx`
+12. Extend workload disk-list derivations and presentation helpers through `frontend-modern/src/components/Workloads/diskListModel.ts` rather than rebuilding usage math, progress-state mapping, or threshold-color routing inside drawer components.
     Workload drawer filesystem rows must consume the same canonical disk
     presentation. Known utilization may supply bounded progress metadata to
     the shared detail-row primitive while retaining percentage, capacity, and
@@ -3578,13 +3586,10 @@ re-accumulating discovery heuristics back into the performance hot-path mapper.
 That mapper may add simple host-agent thermals rows from already-loaded sensor
 metadata, including `thermalState`, but it must not perform additional resource
 lookups, history reads, or polling work to decorate the drawer.
-The Workloads disk list now follows the same pattern: the shell stays in
-`frontend-modern/src/components/Workloads/DiskList.tsx`, while disk-row
-presentation derivations and fallback tooltip/runtime wiring live in
-`frontend-modern/src/components/Workloads/diskListModel.ts` and
-`frontend-modern/src/components/Workloads/useDiskListState.ts`. Future disk
-usage math, threshold-color routing, and fallback handling must extend
-through those owners instead of accreting back into the shell.
+The legacy Workloads `DiskList` shell and `useDiskListState` hook retired once
+`GuestDrawerOverview` consumed `frontend-modern/src/components/Workloads/diskListModel.ts`
+directly; future disk usage math, per-filesystem threshold-color routing, and
+fallback handling stay on `frontend-modern/src/components/Workloads/diskListModel.ts`.
 The Workloads filter now follows that same ownership rule: the shell
 stays in `frontend-modern/src/components/Workloads/WorkloadsFilter.tsx`, which
 composes the shared `FilterBar` primitive, while toolbar defaults,

@@ -51,6 +51,12 @@ to show whether another destination delayed it. Each receiver records the
 request and its acceptance separately. A request that was refused or timed out
 does not count as a delivery.
 
+In `awkward` and `group`, Chromium also opens the HTML from the local mail
+receiver. Check the alert and its recovery at five widths, down to 320
+pixels. One long resource must leave the other readings and labels
+intact. Recovery links must work with the original identifiers. The
+email cannot run scripts or make network requests.
+
 | Cases | Evidence to check |
 | --- | --- |
 | `normal`, `awkward`, `echo` | One send per event, valid Unicode and escaping, no duplicate from an echoed message. |
@@ -69,7 +75,7 @@ does not count as a delivery.
 | `flap-restart` | A flapping alert persists through a restart. Check the original pause deadline, a healthy peer and recovery after the hold. |
 | `recovery-in-flight`, `graceful`, `kill` | A quick recovery, shutdown and abrupt restart while requests are in flight. |
 | `offline`, `outage`, `warning` | Connection loss, exhausted retries and the standing delivery warning. A fresh success releases the still-open alert. Only the working control should get the old outage warning and its recovery. |
-| `actions` | Loading, read failure, filtering, inspecting a group, going to settings, retrying and dismissing in the browser. |
+| `actions` | Load and filter the log, inspect a group and test a saved webhook. Check the warning and all-clear at each destination after Retry and again after Dismiss. |
 | `close-before-accept`, `lost-ack` | Identical disconnects before and after acceptance. Only the receiver knows which one happened. |
 | `kill-accepted`, `truncated` | A receiver accepts before Pulse stops or an incomplete HTTP response arrives. Inspect actual copies separately from the audit. |
 
@@ -95,6 +101,23 @@ count that copy as a failure, even when the log shows just one success.
 The `all` run includes them, finishes the remaining cases and exits with
 status 1 if any case failed. Compare `close-before-accept` to see what a
 retry protects when the receiver did nothing before disconnecting.
+
+In `truncated`, the HTTP connection ends before the advertised length.
+Pushover, Telegram, ntfy, Gotify and Slack have already sent a complete
+success reply. Require one request and no failure in Recent delivery
+activity for each. Discord, the generic webhook and Apprise have not
+returned a recognisable receipt. Count their copies too.
+
+In both disconnect tests and both abrupt restarts, compare `messageId`
+for email and `sequenceId` for ntfy. The retry must keep the original
+ID, even if the receiver did nothing. A new alert and a recovery need
+their own IDs. Mailboxes can recognise a retransmission and ntfy clients
+can update the existing notification. Matching IDs alone do not prove
+that only one copy arrived.
+
+Check Pushover requests for the same message at least five seconds
+apart after server failures, missing replies and abrupt restarts.
+An unrelated message can still go out during that interval.
 
 These checks cannot prove inbox receipt, the behavior of a hosted provider,
 or exactly-once delivery across two independent systems.

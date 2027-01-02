@@ -180,11 +180,24 @@ This matters only if a script or an AI changes settings through the Pulse API. T
 
 If a script has changed single thresholds before, open **Alerts → Thresholds** and check that the others are still there.
 
+### Smaller Pulse Pro downloads in v6.13.0
+
+This applies to Pulse Pro on Linux and in Proxmox containers. Docker images still include every agent.
+
+- **The Pulse Pro download is about a fifth of its earlier size.** It now carries only the agent for the server's own platform, as the Community download has since v6.12.0. An update started inside Pulse should now finish in a container with about 1 GB of memory. Pulse gets agents for other platforms from GitHub when they are needed.
+- **Servers that can't reach GitHub need one more step.** If you monitor other platforms, update Pulse Pro as usual, then add the other agents from the complete archive `pulse-v6.13.0.tar.gz` on the public release page. Follow [these steps](https://github.com/rcourtman/Pulse/blob/v6.12.0/docs/UNIFIED_AGENT.md#agents-on-a-different-platform-from-the-pulse-server), and repeat them after each server update. Do not install Pulse from that archive, because it holds the Community server.
+
 ### Connections and agents in v6.13.0
 
 - **TrueNAS connections without HTTPS now show a warning.** They keep working. Pulse may send their API key or password unencrypted, so turn on **Use HTTPS** if your TrueNAS supports it.
 - **Agents behind a reverse proxy are limited by their own address.** This applies if the proxy is listed in `PULSE_TRUSTED_PROXY_CIDRS`. Before, all agents behind one proxy shared a single limit on command connections.
 - **Organizations: Proxmox and email connections follow the organization's address limits.** This only matters if you use organizations. It applies when an organization owner or admin adds a connection, changes its address or imports a backup, when a setup script or agent registers a connection for the organization, and when a connection stops going through an agent. Those connections no longer use a web proxy. If one can be reached only through a proxy, ask an instance administrator to save it. These connections also need the Pulse agent to show temperatures, because Pulse no longer reads them over SSH. Connections you already have keep working.
+
+### Hosting Pulse for your clients in v6.13.0
+
+- **Update your control plane to v6.13.0 soon.** This only matters if you run Pulse for clients on your own server. The update includes a security fix for how team member changes reach client workspaces. Follow [Upgrading to a new release](https://github.com/rcourtman/Pulse/blob/v6.12.0/docs/MSP.md#upgrading-to-a-new-release). For this fix, updating the control plane is enough, and client workspaces keep running.
+- **Only the person who runs the service can suspend an organization or lift a suspension.** This only matters if you host Pulse for other organizations. Organization owners and API tokens can no longer do either, and owners can't delete an organization while it is suspended. If a script uses a token for this, have it sign in with the administrator's user name and password. Open live pages of a suspended organization now stop updating within about 15 seconds.
+- **Check for existing suspensions before you update client workspaces.** An owner who suspended their own organization can't lift that any more. First run `upgrade.sh` without `--rollout-tenants`. Then run the new `suspension list` command, and lift any suspension you don't want to keep with `suspension lift`. After that, run `upgrade.sh --rollout-tenants`. `docs/MSP.md` in this release lists the commands.
 
 ### Alerts that may start in v6.13.0
 

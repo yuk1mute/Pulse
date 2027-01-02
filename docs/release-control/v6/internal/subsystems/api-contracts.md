@@ -143,8 +143,18 @@ EOF sentinel permits defaults; a wrapped read error is not absence. Rejection
 returns the existing generic 400 invalid_request without persisting selected or
 peer organization changes or echoing supplied values. Method/hosted/persistence,
 default-organization and lookup checks retain their ordering. Unsuspend has no
-parameter body and is unchanged, as are authentication, authorization, conflict
-checks and the 30-day deletion default.
+parameter body and is unchanged, as are authentication, conflict checks and the
+30-day deletion default. Suspend and unsuspend are for the platform admin:
+`requireOrgSuspensionAuthority` in `internal/api/cloud_org_admin_auth.go` refuses
+organization owners and every API token with a message naming who can help, so an
+owner can neither lift a suspension nor start one they could not undo. While
+an organization is suspended, `DELETE /api/orgs/{id}` refuses everyone and soft
+deletion refuses all but the platform admin, because deleting and recreating it would
+drop the suspension. That holds through a deletion the admin schedules. The admin
+deletes one with their password or proxy sign-in, not a browser session. Otherwise soft deletion stays with the owner. The billing-state routes and the control plane's own
+workspace state are separate and unchanged. `billing_state_authz_test.go` proves
+owners, tokens and the admin on these routes, and
+`org_suspension_escape_test.go` proves deletion through the full router.
 
 Registered org_lifecycle_handlers_test.go exercises real selected/peer saved
 metadata, damaged/duplicate/oversized/read-failed bodies, supported defaults and
@@ -6578,6 +6588,16 @@ auto-register mutation boundary.
     `internal/api/rbac_handlers_test.go`, and the rejection cases in
     `pkg/auth/sqlite_manager_test.go`.
 
+    Role writes in `internal/api/access_control_handlers.go` never replace a role
+    by accident and say what was wrong. `POST /api/admin/roles` answers 409
+    `role_exists` for an ID in use; only `PUT` updates a saved role. Both answer
+    400 for a missing or malformed ID, a missing name, a permission without an
+    action or resource, or an effect other than `allow` or `deny`. A built-in role
+    answers 409 `built_in_role`; an unknown role or an inheritance loop answers
+    400. HTTP 500 is left for storage failures, so a client can tell a request to
+    correct from a result it must check. Proof:
+    `internal/api/rbac_role_save_test.go`.
+
 35. A published capability is a promise the route has to keep. Every field of
     `securityStatusSettingsCapabilities` names a surface the frontend gates on,
     so a capability that reports `true` where the matching route answers `403`
@@ -7069,6 +7089,9 @@ passes freshness explicitly to the manager and marks responses no-store. Manual
 checks send force=true without overriding the saved channel. UpdateInfo.releaseDate
 is optional when the provider has no publication date. Handler and client tests
 cover this transport contract.
+A failed check stays a plain-text 500. Its body is one fixed sentence chosen by
+failure category from `updates.UpdateCheckFailureMessage`, never the underlying
+error, which is only logged.
 
 
 ### Attention flapping summary and finding alert-mirror fields
@@ -7753,7 +7776,10 @@ read spans the longest retained class (30 days) so dead-letter evidence is not
 silently excluded, while `completed_retention_days: 7` and
 `dead_letter_retention_days: 30` disclose the mixed completeness of that
 window. `limit` defaults to 50 and is capped at 200; the Alerts evidence view
-requests that bounded maximum. The
+requests that bounded maximum. An attempt with failure class
+`connectivity` can include a `connectionIssue` of `dns`, `refused`, `timeout`
+or `interrupted`. Existing records need no value. Ignore any other
+value or one attached to a success or another class. The
 frontend transport in `frontend-modern/src/api/notifications.ts` validates
 entry shape and drops malformed rows rather than rendering them. A failed
 attempt can also carry a `followUp` of `sent`, `cancelled`, `retried` or
@@ -11856,6 +11882,16 @@ signed command decision and the signed settings payload, restricted to the
 agent-applied settings key schema, rather than treating `desiredConfig` itself
 as a direct member of that signature payload.
 
+Agent profile writes name their author and refuse settings that cannot work.
+`internal/api/config_profiles.go` takes the user from the authenticated request
+for profile versions, the deployment log and the signed audit log, and records
+`agent_profile_created`, `_updated`, `_rolled_back` and `_deleted` with the full
+request path. Creating or updating a profile answers 400 for an empty name, a
+parent that does not exist or would form a loop, or an interval under one
+second. Deleting a profile that others inherit from answers 409 and keeps it.
+Stored profiles are not rewritten. Proof:
+`internal/api/config_profiles_audit_test.go`.
+
 Its `agent_config_fetch` audit events record every failed fetch but a
 successful fetch only when it is new audit information: the agent's first
 delivery after Pulse starts, a different token or `desiredConfig` hash, or an
@@ -13146,6 +13182,15 @@ queued writer would create a circular wait and freeze every API consumer,
 including live agent reporting and Patrol qualification. Contract proof pins
 the single-lock boundary, and concurrency proof queues the writer before
 exercising the local credential snapshot.
+
+Connection handlers resolve the organization's configuration before they take
+`config.Mu`. Resolving it can build that organization's monitor, which takes the
+same lock, and returns nothing when the organization is stopping or being
+deleted. `GET /api/config/nodes` then answers HTTP 503, never an empty list that
+reads as no connections. Proof: `internal/api/configapi/config_lock_order_test.go`.
+A cluster found while answering that request is stored through
+`Monitor.EditConfig`, so the organization's polls cannot read the connection
+half-written. The request and response are unchanged.
 
 Successful local Basic authentication must also attach the independently
 verified configured username to the request context before the protected
@@ -14552,8 +14597,15 @@ shared SMTP client's valid-FQDN `EHLO` greeting (never `net/smtp`'s default
 That transport stops on authentication,
 configuration, or rejection failures and preserves temporary-failure retries.
 Its returned failure retains the structured cause and actual attempt count.
-Queued alert email has its own retry schedule. Each entry in delivery
-activity represents one queue attempt with at most one SMTP transaction.
+Queued alert email has its own retry schedule. Retransmitting the same
+queued message keeps the Message-ID across attempts and restarts. A new
+reminder, a recovery or a change in group membership gets a different ID.
+The ID cannot establish whether the server accepted the first copy.
+Each entry in delivery activity represents one queue attempt with at most
+one SMTP transaction.
+Use the entry's `attempts` field for its position in the retry sequence.
+The diagnostic reports the mail server response or transport failure.
+It omits the per-connection attempt count.
 This limit belongs to the queued alert envelope. It does not change the
 retry settings of the shared sender used by reports and direct mail.
 SMTP acceptance proves only that the configured server accepted the message,
@@ -15881,6 +15933,13 @@ Additive string field `failureClass` on `400` JSON error responses from
 `internal/api/alerting/notifications.go`, populated from
 `notifications.ClassifyNotificationFailureError(err)` (with
 `notifications.ClassFromHTTPStatus(status)` for non-2xx webhook responses).
+
+On a connectivity failure either test can also return the optional
+`connectionIssue` from the delivery log contract. The same field on a
+rehearsal outcome describes its last failed attempt, including a retry
+cancelled after that attempt. Ignore unrecognized values and values on
+other classes. Never derive one from the human-readable error.
+See the handler tests and `apiClient.error.test.ts`.
 `frontend-modern/src/utils/apiClient.ts` (`createAPIErrorFromResponse`)
 preserves bounded `failureClass` on thrown API errors, and `docs/API.md` plus
 `frontend-modern/public/docs/API.md` document the contract. Existing clients
@@ -15888,6 +15947,48 @@ that ignore `failureClass` are unaffected. Verified by
 `TestWriteTestNotificationError`,
 `TestTestWebhookReturnsAuthoritativeFailureClass`, `apiClient.error.test.ts`,
 `docsLinks.test.ts`, and `scripts/tests/test_api_reference_routes.py`.
+
+For email only, a successful `sent` audit with `failureClass` set to
+`rejected` records acceptance for some recipients and a permanent
+refusal for others. The successful transaction prevents a duplicate retry.
+No mailbox or server reply belongs in that audit. The optional test
+error `code` and failed rehearsal `reason` are `some_recipients_refused`.
+The test exposes the rejected addresses in `detail`. See
+`TestWriteTestNotificationError` and `email_partial_recipient_test.go`.
+
+A successful recovery after a partial email firing means every eligible
+address accepted the recovery. An address refused on every firing is
+ineligible. No recipient list is added to the activity or rehearsal API.
+See `TestRehearsalReportsRefusedAddressesAndKeepsRecoveryAfterRestart`.
+
+A failed write of a direct receipt keeps delivery status `unavailable`
+with `notification_storage_unsettled`, even if a general storage probe
+succeeds. This uses the existing settlement count. It does not classify
+the provider as having refused a message.
+See `TestEmailReceiptClosesOnceAfterDirectDelivery`.
+
+For email tests and live delivery, one parsed address produces one
+recipient even if several entries give it different names. Preserve
+the first spelling. This leaves the stored settings and the destination
+used to match a later recovery unchanged. See
+`TestEmailRecipientIdentityUsesTheParsedAddress`.
+
+On a rejected email with no acceptance, the test response, log entry
+and rehearsal outcome may carry `emailRefusal`. The only values are
+`sender`, `recipient` and `message`. A partial delivery or a connection
+failure alone carries no refused step. See `TestWriteTestNotificationError`
+and `TestGetDeliveryLogKeepsTheEmailRefusalAfterRestart`.
+
+If a mail server refuses a recipient and disconnects before accepting
+any message, the direct test returns `emailRefusal: recipient`. It does
+not open another session. A queued send can retry the other addresses.
+After acceptance the log records partial success. Recovery uses only
+the addresses that accepted the alert.
+See `TestEmailRefusalDisconnectAppliesOnlyToThisMessage` and
+`TestEmailRefusalDisconnectKeepsRemainingRecipientsAcrossRestart`.
+If the connection then fails before the body, the attempt and rehearsal
+can include both `failureClass: connectivity` and `emailRefusal: recipient`.
+See `TestEmailRefusalDisconnectFinishesRehearsalBeforeRetry`.
 
 ### Plain-text refusals keep their reason (24 December 2026)
 
@@ -16467,8 +16568,8 @@ Proof: `internal/api/security_regression_test.go`, `internal/api/config_transfer
 
 ### Alert destinations depend on the token's scope (25 December 2026)
 
-For an API token without `settings:write`, webhook `url` and `template`, webhook history addresses,
-Apprise `targets`, `serverUrl` and `configKey`, and push check `token` are masked or left out. Field
+For an API token without `settings:write`, webhook `url` and `template`, webhook history addresses
+(also inside error text), Apprise `targets`, `serverUrl` and `configKey`, and push check `token` are masked or left out. Field
 names and types are unchanged. A saved address that contains the mask gets `400`.
 `GET /api/admin/webhooks/audit` needs `settings:read` and `settings:write`.
 Proof: `internal/api/alerting/destination_masking_test.go`, `internal/api/audit_reporting_scope_test.go`.
@@ -16602,6 +16703,14 @@ Proof: `internal/api/patrol_action_broker_test.go`.
 keeps its remediation lock. Routes and fields are unchanged.
 Proof: `internal/api/patrol_updates_safety_test.go`.
 
+### Suspension ends open streams (27 December 2026)
+
+`orgOpenRevalidator` in `internal/api/org_access_policy.go` ends live reads (WebSocket,
+event streams and live container logs) of an organization that becomes suspended or
+pending deletion, for signed-in users and API tokens, within the usual recheck interval.
+New requests were already refused. The default organization and finished responses are
+unchanged. Proof: `TestSuspendingAnOrganizationEndsItsStreams` in `org_access_policy_test.go`.
+
 ### Proxmox and SMTP saves record an outbound policy (27 December 2026)
 
 - Adding a Proxmox VE, Backup Server or Mail Gateway connection, or changing its
@@ -16670,3 +16779,23 @@ scheduled tariff transitions without altering route paths, auth scopes, or expor
 adapting `chat.TurnUsage` to `ai.PatrolTurnUsage`.
 Proof: `TestHandleExportAICostHistoryPricesEventsAtEventTimestamp`,
 `TestAdaptPatrolTurnUsagesPreservesResponseModel`.
+
+### Proxmox connection guest agent readings (29 December 2026)
+
+`disableGuestAgentReads` is an optional PVE-only boolean on `/api/config/nodes`
+(`internal/api/configapi/config_handlers.go`,
+`internal/api/configapi/config_node_handlers.go`, `Pulse#2439`). `POST` and `PUT`
+save it, omitting it on `PUT` keeps the saved value, and `GET` returns it when
+`true`. A new endpoint cannot silently drop an opt-out during a cluster merge:
+edit the existing connection first (409). With it on, `/api/diagnostics` reports
+the VM disk check as not tested. Running VM rows add the `diskStatusReason`
+value `agent-reads-off` unless linked disks are available and the
+`guestAgentStatus` value `reads-off`.
+
+Verified by `TestPVEDisableGuestAgentReadsCRUD` and
+`TestHandleAddNodeDoesNotDropGuestAgentOptOutOnClusterMerge`.
+
+The Proxmox connection editor sends `disableGuestAgentReads` on edits only
+when touched. Saving an unrelated edit in an older form cannot turn reads
+back on. Guided setup omits this option. Verified by `nodes.test.ts`,
+`NodeModalMonitoringSection.test.tsx` and `useNodeModalState.guidedSetup.test.ts`.

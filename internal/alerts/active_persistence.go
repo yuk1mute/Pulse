@@ -527,6 +527,7 @@ func normalizeAlertForMirrorDigest(alert *Alert) Alert {
 	normalized := *alert
 	normalized.LastSeen = time.Time{}
 	normalized.HeldAt = time.Time{}
+	normalized.EscalationFrom = time.Time{}
 	if normalized.OperationalRecord != nil {
 		record := *normalized.OperationalRecord
 		record.LastObservedAt = time.Time{}
@@ -786,6 +787,7 @@ func (m *Manager) restoreActiveAlertSnapshots(alerts []*Alert, source string, re
 		m.packageChecks = nil
 		m.resetActiveRecoveryState()
 		m.restoredBackupNotifications = nil
+		m.closeAllFiringWaitsNoLock()
 		m.activeAlertAlias = make(map[string]string)
 		m.ackState = make(map[string]ackRecord)
 		m.ackStateByCanonical = make(map[string]ackRecord)
@@ -983,8 +985,12 @@ func (m *Manager) scheduleRestoredCriticalAlert(alert *Alert, epoch uint64) {
 			var dispatchLogs notificationPolicyDiagnostics
 			m.mu.Lock()
 			if active, ok := m.getActiveAlertNoLock(a.ID); ok && active.StartTime.Equal(a.StartTime) {
-				if active.LastNotified == nil && !awaitsMetricReading(active) {
-					m.dispatchAlertLocked(active, false, &dispatchLogs)
+				if active.Level == AlertLevelCritical && active.LastNotified == nil && !awaitsMetricReading(active) {
+					if m.config.Enabled {
+						m.dispatchAlertLocked(active, false, &dispatchLogs)
+					} else {
+						active.NotificationHeld = true
+					}
 				}
 			}
 			m.mu.Unlock()

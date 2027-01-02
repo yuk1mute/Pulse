@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { checkHold, checkReadback } = require('../browser.cjs');
+const { checkHold, checkReadback, checkRestartRows } = require('../browser.cjs');
 const { checkSavedTestFeedback } = require('../operator.cjs');
 
 const login = 'Check the login, token and permissions for this destination.';
@@ -13,6 +13,20 @@ function verify(...attempts) {
   const steps = attempts.map(([, text, insideDetails]) => ({ text, insideDetails }));
   checkReadback('problems', rows, steps, 'causes', 'actions');
 }
+
+test('a restart shows the retry count on the interrupted send alone', () => {
+  const first = 'Sent\nLocal slack\nrestart-target (CPU)';
+  const next = 'Sent\nLocal slack\nnext-target (CPU)';
+  const recovery = 'Sent\nLocal slack\nResolved\nrestart-target (CPU)';
+  const retry = first + '\n2 attempts';
+  checkRestartRows([recovery, next, retry], 'kill', true);
+  checkRestartRows([recovery, next, retry], 'kill-accepted', true);
+  checkRestartRows([recovery, next, first], 'graceful', true);
+  assert.throws(() => checkRestartRows([recovery, next, first], 'kill', true));
+  assert.throws(() => checkRestartRows([recovery, next, retry], 'graceful', true));
+  assert.throws(() => checkRestartRows([recovery + '\n2 attempts', next, first], 'kill', true));
+  assert.throws(() => checkRestartRows([recovery, next + '\n2 attempts', retry], 'kill', true));
+});
 
 test('the open alert must show the reason and deadline recorded by Pulse', () => {
   const quiet = { reason: 'quiet_hours:performance', quietHoursReplayAt: '2026-05-15T08:00:00Z' };
@@ -40,16 +54,55 @@ test('the activity list preserves each deferred event and explains its quiet per
   assert.throws(() => check(explained, explained, row, row), /explain the quiet period once/);
 });
 
+test('partial acceptance needs a recipient check, even after successful recoveries', () => {
+  const action = 'Send a test email to check for refused addresses.';
+  const row = 'Sent to some\nEmail\n';
+  const steps = [
+    { text: action, insideDetails: false },
+    { text: action, insideDetails: true },
+  ];
+  const rows = [row + action + '\nOpen settings', row + 'Technical details\nOpen settings'];
+  checkReadback('problems', rows, steps, 'partial', 'normal');
+  assert.throws(
+    () => verify(['Sent to some', certificate, false]),
+    /advice does not address the cause/,
+  );
+});
+
+test('mail advice must match the part the server refused', () => {
+  const sender = 'Use a From address this mail server allows.';
+  const recipient = 'Check the recipient addresses and sending permissions.';
+  const message = 'Check the mail server’s size limit and content rules.';
+  verify(
+    ['Sender refused', sender, false],
+    ['Recipient refused', recipient, false],
+    ['Message refused', message, false],
+  );
+  assert.throws(() => verify(['Sender refused', recipient, false]), /advice does not address/);
+  assert.throws(() => verify(['Recipient refused', message, false]), /advice does not address/);
+  verify([
+    'Recipient refused',
+    'Connection lost before delivery. Check the recipient list.',
+    false,
+  ]);
+  assert.throws(
+    () => verify(['Recipient refused', 'Check for the message before retrying.', false]),
+    /advice does not address/,
+  );
+});
+
 test('only a repeated correction may move into the details of a later attempt', () => {
   const first = ['Authentication failure', login, false];
   const repeated = ['Authentication failure', login, true];
   verify(first, repeated, repeated, ['TLS failure', certificate, false]);
-  assert.throws(() => verify(repeated), /only identical adjacent advice/);
-  assert.throws(() => verify(first, first), /only identical adjacent advice/);
+  verify(first, ['TLS failure', certificate, false], repeated);
   assert.throws(
-    () => verify(first, ['TLS failure', certificate, true]),
-    /only identical adjacent advice/,
+    () => verify(first, ['TLS failure', certificate, false], first),
+    /only repeated advice/,
   );
+  assert.throws(() => verify(repeated), /only repeated advice/);
+  assert.throws(() => verify(first, first), /only repeated advice/);
+  assert.throws(() => verify(first, ['TLS failure', certificate, true]), /only repeated advice/);
   assert.throws(
     () => verify(first, ['TLS failure', login, true]),
     /advice does not address the cause/,
@@ -79,23 +132,48 @@ test('a dismissed warning stays behind the notification still retrying', () => {
   }
 });
 
-test('a lost mail reply leaves the first attempt unconfirmed even after success', () => {
+test('a successful retry can repeat a message when the first reply was lost', () => {
   const inbox = 'Check the inbox before retrying.';
   const step = { text: inbox, insideDetails: false };
   const active = ['Retrying', 'Email', 'Delivery unconfirmed', inbox, 'Open settings'].join('\n');
-  const past = 'Sent later\nEmail\nEarlier attempt unconfirmed';
+  const past = 'Sent later\nEmail\nPossible duplicate';
   for (const scenario of ['close-before-accept', 'lost-ack']) {
+    const replies = Array.from(
+      { length: 8 },
+      (_, i) => 'Sent later\nLocal receiver' + i + '\nPossible duplicate',
+    );
     const review = (row, action) =>
-      checkReadback('problems', [row], [action], 'unconfirmed', scenario);
+      checkReadback('problems', [row, ...replies], [action], 'unconfirmed', scenario);
     review(active, step);
     review(past, null);
     assert.throws(() =>
       review(active.replace('Delivery unconfirmed', 'Rejected by destination'), step),
     );
     assert.throws(() => review(active.replace(inbox, login), { ...step, text: login }));
-    assert.throws(() => review(past.replace('Earlier attempt', 'Delivery'), null));
+    assert.throws(() => review(past.replace('Possible duplicate', 'Delivery unconfirmed'), null));
     assert.throws(() => review(past + '\n' + inbox, step));
+    replies[0] = replies[0].replace('Possible duplicate', 'No complete reply');
+    assert.throws(() => review(past, null));
   }
+});
+
+test('a partial HTTP reply needs a check only when the receipt is missing', () => {
+  const advice = 'Check for the message before retrying.';
+  const check = (cause, text, third = 'Local discord') => {
+    const rows = ['Local generic', 'Apprise', third].map((name, i) =>
+      ['Retrying', name, cause, i === 0 ? text : '', 'Open settings'].join('\n'),
+    );
+    const steps = rows.map((_, i) => ({ text, insideDetails: i > 0 }));
+    checkReadback('problems', rows, steps, 'unconfirmed', 'truncated');
+  };
+  check('No complete reply', advice);
+  assert.throws(() => check('Possible duplicate', advice));
+  assert.throws(
+    () => check('No complete reply', advice, 'Local ntfy'),
+    /without a complete receipt/,
+  );
+  assert.throws(() => check('Connection refused', advice));
+  assert.throws(() => check('No complete reply', login), /advice does not address the cause/);
 });
 
 test('a repaired delivery must not keep a stale correction', () => {

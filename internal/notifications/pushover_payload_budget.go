@@ -1,7 +1,6 @@
 package notifications
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -38,7 +37,7 @@ func pushoverGroupedMessage(primary string, total int, others []string, messageB
 	if messageBudget <= 0 {
 		return fmt.Sprintf("%s\n\n%s:\n%s", primary, moreAlerts(total-1), strings.Join(others, "\n"))
 	}
-	return fitGroupedAlertLines(primary, total, others, messageBudget, pushoverGroupedOmissionBuffer, pushoverTruncationMarker, "\n", utf8.RuneCountInString)
+	return fitGroupedAlertLines(primary, total, others, messageBudget, pushoverGroupedOmissionBuffer, pushoverTruncationMarker, "\n\n", "\n", "\n", utf8.RuneCountInString)
 }
 
 // pushoverGroupedResolvedMessage builds the message body of a grouped Pushover
@@ -52,25 +51,39 @@ func pushoverGroupedResolvedMessage(verb string, total int, entries []string, me
 	return fitGroupedResolvedEntries(verb, total, entries, messageBudget, pushoverGroupedOmissionBuffer, utf8.RuneCountInString)
 }
 
+func writePushoverIdentity(b *strings.Builder, data WebhookPayloadData) {
+	b.WriteString("• Resource: ")
+	b.WriteString(data.ResourceName)
+	b.WriteByte('\n')
+	if node := data.DetailNode(); node != "" {
+		b.WriteString("• Node: ")
+		b.WriteString(node)
+		b.WriteByte('\n')
+	}
+}
+
 // pushoverBuiltInFiringDetailsLen returns the exact rune count of the details
 // block appended after {{.Message}} in the built-in Pushover firing template.
 func pushoverBuiltInFiringDetailsLen(data WebhookPayloadData) int {
 	var b strings.Builder
-	b.WriteString("\n\n• Resource: ")
-	b.WriteString(data.ResourceName)
-	if data.Node != "" {
-		b.WriteString("\n• Node: ")
-		b.WriteString(data.Node)
+	b.WriteString("\n\n")
+	writePushoverIdentity(&b, data)
+	if !data.MessageShowsReading {
+		b.WriteString("• Type: ")
+		b.WriteString(alertTypeDisplay(data.Type))
+		b.WriteByte('\n')
+		if data.HasReading {
+			b.WriteString("• Value: ")
+			b.WriteString(data.ValueFormatted)
+			b.WriteByte('\n')
+		}
 	}
-	b.WriteString("\n• Type: ")
-	b.WriteString(alertTypeDisplay(data.Type))
 	if data.HasReading {
-		b.WriteString("\n• Value: ")
-		b.WriteString(data.ValueFormatted)
-		b.WriteString("\n• Threshold: ")
+		b.WriteString("• Threshold: ")
 		b.WriteString(data.ThresholdFormatted)
+		b.WriteByte('\n')
 	}
-	b.WriteString("\n• Duration: ")
+	b.WriteString("• Duration: ")
 	b.WriteString(data.Duration)
 	return utf8.RuneCountInString(b.String())
 }
@@ -81,15 +94,13 @@ func pushoverBuiltInResolvedDetailsLen(data WebhookPayloadData) int {
 	var b strings.Builder
 	b.WriteString("\n\n")
 	if data.AlertCount <= 1 {
-		b.WriteString("• Resource: ")
-		b.WriteString(data.ResourceName)
-		if data.Node != "" {
-			b.WriteString("\n• Node: ")
-			b.WriteString(data.Node)
+		if !data.MessageNamesResource {
+			writePushoverIdentity(&b, data)
+			b.WriteString("• Type: ")
+			b.WriteString(alertTypeDisplay(data.Type))
+			b.WriteByte('\n')
 		}
-		b.WriteString("\n• Type: ")
-		b.WriteString(alertTypeDisplay(data.Type))
-		b.WriteString("\n• Duration: ")
+		b.WriteString("• Duration: ")
 		b.WriteString(data.Duration)
 		b.WriteString("\n")
 	}
@@ -116,10 +127,8 @@ func pushoverBuiltInResolvedDetailsLen(data WebhookPayloadData) int {
 // A JSON body that already satisfies Pushover's rules, or a non-object payload,
 // is returned unchanged byte for byte.
 func fitPushoverPayload(payload []byte) []byte {
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.UseNumber()
-	var body map[string]any
-	if err := decoder.Decode(&body); err != nil || body == nil {
+	body, ok := decodeWebhookJSONBody(payload)
+	if !ok {
 		return payload
 	}
 
@@ -209,14 +218,10 @@ func fitPushoverPayload(payload []byte) []byte {
 	if !changed {
 		return payload
 	}
-
-	var buf bytes.Buffer
-	encoder := json.NewEncoder(&buf)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(body); err != nil {
-		return payload
+	if encoded, ok := encodeWebhookJSONBody(body); ok {
+		return encoded
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n")
+	return payload
 }
 
 func pushoverFallbackMessage(title any) string {

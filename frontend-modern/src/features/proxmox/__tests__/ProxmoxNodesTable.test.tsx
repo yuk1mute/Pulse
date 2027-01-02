@@ -59,25 +59,38 @@ vi.mock('@/components/Workloads/StackedDiskBar', () => ({
   StackedDiskBar: (props: {
     mode?: string;
     summaryStrategy?: string;
+    disks?: Array<{ mountpoint?: string; device?: string }>;
     aggregateDisk?: { usage?: number; used?: number; total?: number };
     formatAggregatePercent?: (value: number) => string;
-    thresholds?: { warning: number; critical: number } | null;
-  }) => (
-    <div
-      data-testid="stacked-disk-bar"
-      data-mode={props.mode}
-      data-summary-strategy={props.summaryStrategy}
-      data-usage={props.aggregateDisk?.usage}
-      data-used={props.aggregateDisk?.used}
-      data-total={props.aggregateDisk?.total}
-      data-warning={props.thresholds?.warning}
-      data-critical={props.thresholds?.critical}
-    >
-      {props.aggregateDisk?.usage !== undefined && props.aggregateDisk.usage >= 0
-        ? props.formatAggregatePercent?.(props.aggregateDisk.usage)
-        : null}
-    </div>
-  ),
+    thresholds?:
+      | { warning: number; critical: number }
+      | ((disk: {
+          mountpoint?: string;
+          device?: string;
+        }) => { warning: number; critical: number } | null | undefined)
+      | null;
+  }) => {
+    const resolved = () =>
+      typeof props.thresholds === 'function'
+        ? props.thresholds(props.disks?.[0] ?? { mountpoint: '/' })
+        : props.thresholds;
+    return (
+      <div
+        data-testid="stacked-disk-bar"
+        data-mode={props.mode}
+        data-summary-strategy={props.summaryStrategy}
+        data-usage={props.aggregateDisk?.usage}
+        data-used={props.aggregateDisk?.used}
+        data-total={props.aggregateDisk?.total}
+        data-warning={resolved()?.warning}
+        data-critical={resolved()?.critical}
+      >
+        {props.aggregateDisk?.usage !== undefined && props.aggregateDisk.usage >= 0
+          ? props.formatAggregatePercent?.(props.aggregateDisk.usage)
+          : null}
+      </div>
+    );
+  },
 }));
 
 vi.mock('@/components/Workloads/MetricMiniSparkline', () => ({
@@ -881,6 +894,30 @@ describe('ProxmoxNodesTable', () => {
     );
   });
 
+  it('resolves node CPU temperature thresholds from node IDs without linked Machine aliases', () => {
+    render(() => (
+      <ProxmoxNodesTable
+        nodes={[
+          makeNodeResource({
+            id: 'registry-pve-1',
+            temperature: 84,
+            proxmox: { sourceId: 'cluster-pve-1' },
+            agent: { agentId: 'machine-1' },
+          }),
+        ]}
+        guests={[]}
+        emptyIcon={<span />}
+        emptyTitle="No Proxmox VE nodes"
+        emptyDescription="No nodes"
+      />
+    ));
+
+    expect(getMetricThresholdsMock).toHaveBeenCalledWith('node', 'temperature', [
+      'cluster-pve-1',
+      'registry-pve-1',
+    ]);
+  });
+
   it('keeps an open temperature alert visible on a reading that dipped under its trigger', () => {
     // minipc on 2026-10-06: the row warned "80.0°C" while the cell read a green 72°C.
     activeAlertsMock.value = {
@@ -1476,6 +1513,9 @@ describe('ProxmoxNodesTable', () => {
 
     setState('nodes', 0, 'status', 'degraded');
     expect(screen.getByText('Degraded')).toBeVisible();
+    // Something is wrong with the node, but it still reports.
+    expect(row).toHaveTextContent('2d 4h');
+    expect(row?.className).not.toContain('opacity-60');
 
     setState('nodes', 0, 'sourceStatus', 'proxmox', 'status', 'stale');
     expect(screen.getByText('Stale')).toBeVisible();
@@ -1490,6 +1530,26 @@ describe('ProxmoxNodesTable', () => {
     expect(screen.queryByText('Stale')).not.toBeInTheDocument();
     expect(screen.getByRole('img', { name: 'Online' })).toBeInTheDocument();
     expect(row).toHaveTextContent('2d 4h');
+  });
+
+  it('keeps live agent readings on a warning node while Proxmox is silent', () => {
+    render(() => (
+      <ProxmoxNodesTable
+        nodes={[
+          makeNodeResource({
+            status: 'warning',
+            uptime: 187_200,
+            sourceStatus: { proxmox: { status: 'stale' }, agent: { status: 'online' } },
+          }),
+        ]}
+        guests={[]}
+        emptyIcon={<span />}
+        emptyTitle=""
+        emptyDescription=""
+      />
+    ));
+    expect(screen.getByText('VE stale')).toBeVisible();
+    expect(screen.getByText('pve-node-1').closest('tr')).toHaveTextContent('2d 4h');
   });
 
   it('counts a guest only for its listed parent even without a connection name', () => {

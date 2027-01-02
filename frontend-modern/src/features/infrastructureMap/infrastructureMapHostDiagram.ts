@@ -4,6 +4,7 @@ import {
   formatBytes,
   formatCompactSpeed,
 } from '@/utils/format';
+import { formatTemperature } from '@/utils/temperature';
 import {
   drawPosterFooter,
   drawPosterHeader,
@@ -1354,7 +1355,9 @@ const drawStorageBar = (
     }
   }
 
-  const metaParts = [tile.vdevLayout, tile.sizeLabel].filter(Boolean).join(' · ');
+  // Two datastores with one name are told apart by their server, not their size.
+  const metaParts =
+    tile.datastoreServer ?? [tile.vdevLayout, tile.sizeLabel].filter(Boolean).join(' · ');
   const errText = (tile.zfsErrorCount ?? 0) > 0 ? `${tile.zfsErrorCount} ERR` : '';
   const errW = errText ? textWidth(errText, 9.5, 600) : 0;
   let remW = textStart + textBudget - cursorX - 6;
@@ -1367,6 +1370,8 @@ const drawStorageBar = (
     if (metaBudget >= 24) {
       if (textWidth(metaParts, 10, 400) <= metaBudget) {
         metaText = metaParts;
+      } else if (tile.datastoreServer) {
+        metaText = fitMapName(tile.datastoreServer, metaBudget, 10, 400);
       } else if (tile.sizeLabel && textWidth(tile.sizeLabel, 10, 400) <= metaBudget) {
         metaText = tile.sizeLabel;
       } else if (tile.vdevLayout && !tile.sizeLabel) {
@@ -1443,7 +1448,7 @@ const hostGpuLabel = (host: DiagramTile): string => {
   if (host.gpuUtilPercent !== undefined && host.gpuUtilPercent > 0) {
     return `GPU ${Math.round(host.gpuUtilPercent)}%`;
   }
-  return host.gpuTempC !== undefined ? `GPU ${Math.round(host.gpuTempC)}°C` : 'GPU';
+  return host.gpuTempC !== undefined ? `GPU ${formatTemperature(host.gpuTempC)}` : 'GPU';
 };
 
 const hostHeaderH = (density: MapLayoutOptions['density']): number =>
@@ -1662,12 +1667,11 @@ const sizeHostFrame = (
         ? String(frame.totalCount)
         : hostCountLabel(frame.host.platform, frame.totalCount, frame)
       : '';
-  const tempC =
+  const tempText =
     frame.host.temperatureC !== undefined && Number.isFinite(frame.host.temperatureC)
-      ? Math.round(frame.host.temperatureC)
-      : undefined;
-  const tempText = tempC !== undefined ? `${tempC}°C` : '';
-  const tempHot = tempC !== undefined && tempC >= 75;
+      ? formatTemperature(frame.host.temperatureC)
+      : '';
+  const tempHot = Boolean(tempText) && Math.round(frame.host.temperatureC!) >= 75;
   const attentionPillText =
     (frame.host.health === 'attention' || frame.host.health === 'critical') && !busyText && !tempHot
       ? (frame.host.attentionPill ?? '')
@@ -1720,7 +1724,7 @@ const sizeHostFrame = (
         6 +
         textWidth(frame.host.diskSummary, 10, 400) +
         (frame.host.diskMaxTempC !== undefined && Number.isFinite(frame.host.diskMaxTempC)
-          ? 8 + textWidth(`max ${Math.round(frame.host.diskMaxTempC)}°C`, 10, 500)
+          ? 8 + textWidth(`max ${formatTemperature(frame.host.diskMaxTempC)}`, 10, 500)
           : 0) +
         (frame.host.unhealthyDiskCount !== undefined && frame.host.unhealthyDiskCount > 0
           ? 8 + textWidth(`${frame.host.unhealthyDiskCount} WARN`, 10, 600)
@@ -2096,7 +2100,7 @@ const drawHostFrame = (
       : undefined;
   const tempReserveW =
     frame.host.temperatureC !== undefined && Number.isFinite(frame.host.temperatureC)
-      ? textWidth(`${Math.round(frame.host.temperatureC)}°C`, 10, 500) +
+      ? textWidth(formatTemperature(frame.host.temperatureC), 10, 500) +
         (hostTempTone(Math.round(frame.host.temperatureC)) !== 'muted' ? 16 : 6)
       : 0;
   const priorityRightW =
@@ -2276,9 +2280,8 @@ const drawHostFrame = (
 
   // 5. Inline host thermal readout/badge when temperature telemetry is reported
   if (frame.host.temperatureC !== undefined && Number.isFinite(frame.host.temperatureC)) {
-    const tempC = Math.round(frame.host.temperatureC);
-    const tempText = `${tempC}°C`;
-    const tone = hostTempTone(tempC);
+    const tempText = formatTemperature(frame.host.temperatureC);
+    const tone = hostTempTone(Math.round(frame.host.temperatureC));
     if (tone !== 'muted') {
       const tempW = textWidth(tempText, 9.5, 600) + 10;
       const tempH = 16;
@@ -2889,9 +2892,8 @@ const drawHostFrame = (
     }
 
     if (frame.host.diskMaxTempC !== undefined && Number.isFinite(frame.host.diskMaxTempC)) {
-      const maxTemp = Math.round(frame.host.diskMaxTempC);
-      const tempTone = diskTempTone(maxTemp);
-      const tempText = `max ${maxTemp}°C`;
+      const tempTone = diskTempTone(Math.round(frame.host.diskMaxTempC));
+      const tempText = `max ${formatTemperature(frame.host.diskMaxTempC)}`;
       const tempWeight: 400 | 500 = tempTone === 'muted' ? 400 : 500;
       const tempW = textWidth(tempText, 10, tempWeight);
       if (stripRight - tempW > bodyX + 64) {

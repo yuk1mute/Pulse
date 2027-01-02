@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -596,6 +597,8 @@ func bindMonitorMetadataStores(
 	)
 }
 
+// getConfig can build an organization's monitor, which waits for config.Mu, and
+// returns nil when that fails. Never call it while holding config.Mu.
 func (h *ConfigHandlers) getConfig(ctx context.Context) *config.Config {
 	c, _, _ := h.getContextState(ctx)
 	return c
@@ -1081,19 +1084,36 @@ func (h *ConfigHandlers) maybeRefreshClusterInfo(ctx context.Context, instance c
 		clusterName = instance.Name
 	}
 
-	config.Mu.Lock()
-	current := findDetectedPVEInstance(h.getConfig(ctx), &instance)
-	if current == nil || current.Disabled {
-		config.Mu.Unlock()
+	// A reload during detection can leave this organization's monitor unbuilt,
+	// and building it takes config.Mu, so resolve it before the edit.
+	cfg, persistence, monitor := h.getContextState(ctx)
+	stored := false
+	var saved config.NodesConfig
+	monitor.EditConfig(func() {
+		current := findDetectedPVEInstance(cfg, &instance)
+		if current == nil || current.Disabled {
+			return
+		}
+		stored = true
+		current.IsCluster = true
+		current.ClusterName = clusterName
+		current.ClusterEndpoints = clusterEndpoints
+		if persistence == nil {
+			return
+		}
+		// Polls keep reading the endpoint lists they copied after the locks are
+		// released, so normalize copies and save from copies.
+		normalizePVEInstancesFromCopies(cfg)
+		saved.PVEInstances = copyPVEInstances(cfg.PVEInstances)
+		saved.PBSInstances = slices.Clone(cfg.PBSInstances)
+		saved.PMGInstances = slices.Clone(cfg.PMGInstances)
+	})
+	if !stored {
 		log.Info().
 			Str("instance", instance.Name).
 			Msg("Discarded cluster validation retry for a connection that was removed, changed, or paused meanwhile")
 		return
 	}
-	current.IsCluster = true
-	current.ClusterName = clusterName
-	current.ClusterEndpoints = clusterEndpoints
-	config.Mu.Unlock()
 
 	log.Info().
 		Str("instance", instance.Name).
@@ -1101,15 +1121,36 @@ func (h *ConfigHandlers) maybeRefreshClusterInfo(ctx context.Context, instance c
 		Int("endpoints", len(clusterEndpoints)).
 		Msg("Updated cluster metadata after validation retry")
 
-	if h.getPersistence(ctx) != nil {
-		h.normalizePVEConfigState(ctx)
-		if err := h.getPersistence(ctx).SaveNodesConfig(h.getConfig(ctx).PVEInstances, h.getConfig(ctx).PBSInstances, h.getConfig(ctx).PMGInstances); err != nil {
+	if persistence != nil {
+		if err := persistence.SaveNodesConfig(saved.PVEInstances, saved.PBSInstances, saved.PMGInstances); err != nil {
 			log.Warn().
 				Err(err).
 				Str("instance", instance.Name).
 				Msg("Failed to persist cluster detection update")
 		}
 	}
+}
+
+func copyPVEInstances(instances []config.PVEInstance) []config.PVEInstance {
+	copies := make([]config.PVEInstance, len(instances))
+	for i := range instances {
+		copies[i] = instances[i].DeepCopy()
+	}
+	return copies
+}
+
+// normalizePVEInstancesFromCopies consolidates the connections and fills in
+// cluster node identities without changing an endpoint list a poll may hold.
+// The caller holds the locks that guard cfg.
+func normalizePVEInstancesFromCopies(cfg *config.Config) {
+	normalized, consolidated := config.ConsolidatePVEInstances(copyPVEInstances(cfg.PVEInstances))
+	config.EnsurePVEClusterNodeIdentities(normalized)
+	if consolidated {
+		cfg.PVEInstances = normalized
+		return
+	}
+	// Other handlers hold pointers into this list while they edit it.
+	copy(cfg.PVEInstances, normalized)
 }
 
 // NodeConfigRequest represents a request to add/update a node
@@ -1134,6 +1175,7 @@ type NodeConfigRequest struct {
 	MonitorPhysicalDisks         *bool    `json:"monitorPhysicalDisks,omitempty"`         // PVE only (nil = enabled by default)
 	PhysicalDiskPollingMinutes   *int     `json:"physicalDiskPollingMinutes,omitempty"`   // PVE only (0 = default 5m)
 	PhysicalDiskAgentOnly        *bool    `json:"physicalDiskAgentOnly,omitempty"`        // PVE only (false = default Proxmox API polling)
+	DisableGuestAgentReads       *bool    `json:"disableGuestAgentReads,omitempty"`       // PVE only (false = read guests through the QEMU guest agent)
 	IncludeNodes                 []string `json:"includeNodes,omitempty"`                 // PVE only - cluster nodes to monitor (empty = all)
 	ExcludeNodes                 []string `json:"excludeNodes,omitempty"`                 // PVE only - cluster nodes to omit from monitoring
 	TemperatureMonitoringEnabled *bool    `json:"temperatureMonitoringEnabled,omitempty"` // All types (nil = use global setting)
@@ -1284,6 +1326,7 @@ type NodeResponse struct {
 	MonitorPhysicalDisks         *bool                     `json:"monitorPhysicalDisks,omitempty"`
 	PhysicalDiskPollingMinutes   int                       `json:"physicalDiskPollingMinutes,omitempty"`
 	PhysicalDiskAgentOnly        bool                      `json:"physicalDiskAgentOnly,omitempty"`
+	DisableGuestAgentReads       bool                      `json:"disableGuestAgentReads,omitempty"`
 	IncludeNodes                 []string                  `json:"includeNodes"` // PVE only - cluster nodes to monitor (empty = all)
 	ExcludeNodes                 []string                  `json:"excludeNodes"` // PVE only - cluster nodes to omit from monitoring
 	TemperatureMonitoringEnabled *bool                     `json:"temperatureMonitoringEnabled,omitempty"`
@@ -2250,16 +2293,21 @@ func detectPVEClusterWithValidator(ctx context.Context, clientConfig proxmox.Cli
 	return isCluster, clusterName, clusterEndpoints
 }
 
-// GetAllNodesForAPI returns all configured nodes for API responses
+// GetAllNodesForAPI returns all configured nodes for API responses, or nil when
+// the organization's configuration is unavailable.
 func (h *ConfigHandlers) GetAllNodesForAPI(ctx context.Context) []NodeResponse {
 	nodes := []NodeResponse{}
 
 	// Refresh cluster metadata if we previously failed to detect endpoints.
 	// Detection waits on the monitored servers, so it works from copies and
 	// the list is read again afterwards.
+	cfg := h.getConfig(ctx)
+	if cfg == nil {
+		return nil
+	}
 	config.Mu.RLock()
-	detectable := make([]config.PVEInstance, len(h.getConfig(ctx).PVEInstances))
-	for i, instance := range h.getConfig(ctx).PVEInstances {
+	detectable := make([]config.PVEInstance, len(cfg.PVEInstances))
+	for i, instance := range cfg.PVEInstances {
 		detectable[i] = instance.DeepCopy()
 	}
 	config.Mu.RUnlock()
@@ -2268,12 +2316,15 @@ func (h *ConfigHandlers) GetAllNodesForAPI(ctx context.Context) []NodeResponse {
 	}
 
 	// Add PVE nodes
+	if cfg = h.getConfig(ctx); cfg == nil {
+		return nil
+	}
 	config.Mu.RLock()
-	pveSnapshot := make([]config.PVEInstance, len(h.getConfig(ctx).PVEInstances))
-	for i, instance := range h.getConfig(ctx).PVEInstances {
+	pveSnapshot := make([]config.PVEInstance, len(cfg.PVEInstances))
+	for i, instance := range cfg.PVEInstances {
 		pveSnapshot[i] = instance.DeepCopy()
 	}
-	discoveryCfg := h.getConfig(ctx).Discovery
+	discoveryCfg := cfg.Discovery
 	config.Mu.RUnlock()
 	for i, pve := range pveSnapshot {
 		node := NodeResponse{
@@ -2295,6 +2346,7 @@ func (h *ConfigHandlers) GetAllNodesForAPI(ctx context.Context) []NodeResponse {
 			MonitorPhysicalDisks:         pve.MonitorPhysicalDisks,
 			PhysicalDiskPollingMinutes:   pve.PhysicalDiskPollingMinutes,
 			PhysicalDiskAgentOnly:        pve.PhysicalDiskAgentOnly,
+			DisableGuestAgentReads:       pve.DisableGuestAgentReads,
 			IncludeNodes:                 config.NormalizePVENodeFilterList(pve.IncludeNodes),
 			ExcludeNodes:                 config.NormalizePVENodeFilterList(pve.ExcludeNodes),
 			TemperatureMonitoringEnabled: pve.TemperatureMonitoringEnabled,
@@ -2310,7 +2362,7 @@ func (h *ConfigHandlers) GetAllNodesForAPI(ctx context.Context) []NodeResponse {
 	}
 
 	// Add PBS nodes
-	for i, pbs := range h.getConfig(ctx).PBSInstances {
+	for i, pbs := range cfg.PBSInstances {
 		verificationExpected := pbs.BackupVerificationExpected()
 		node := NodeResponse{
 			ID:                           generateNodeID("pbs", i),
@@ -2342,7 +2394,7 @@ func (h *ConfigHandlers) GetAllNodesForAPI(ctx context.Context) []NodeResponse {
 	}
 
 	// Add PMG nodes
-	for i, pmgInst := range h.getConfig(ctx).PMGInstances {
+	for i, pmgInst := range cfg.PMGInstances {
 		monitorMailStats := pmgInst.MailStatsEnabled()
 
 		node := NodeResponse{

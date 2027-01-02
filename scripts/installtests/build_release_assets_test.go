@@ -4625,7 +4625,8 @@ func TestBackendAPIShardsKeepRequiredCheckExhaustive(t *testing.T) {
 		// missed, and contiguous slices of go test's own order put it in
 		// exactly one shard while keeping order-coupled neighbours together.
 		// The checked-in weights only choose where those slices are cut.
-		`go test -race -json=false -c -o "$api_bin" ./internal/api`,
+		`api_ldflags=(-ldflags=-w)`,
+		`go test -race -json=false -c "${api_ldflags[@]}" -o "$api_bin" ./internal/api`,
 		`"$api_bin" -test.list=.`,
 		"bash .github/scripts/select-internal-api-shard.sh \\\n              .github/scripts/internal-api-test-seconds.txt \"$API_SHARD_COUNT\" \"$API_SHARD_INDEX\")",
 		"resolved to an empty test list",
@@ -5510,30 +5511,8 @@ func TestReleaseRollbackGuidanceUsesServerUpdateHelper(t *testing.T) {
 		}
 	}
 
-	// The current migration guide deliberately does not offer a generic
-	// exact-version command for an unverified helper or migrated data. Keep
-	// its deployment-owned update/recovery routes, not the historical shortcut.
-	for _, path := range []string{
-		repoFile("docs", "UPGRADE_v6.md"),
-		repoFile("frontend-modern", "public", "docs", "UPGRADE_v6.md"),
-	} {
-		assertFileContainsAll(t, path,
-			"INSTALL.md#manual-update", "helper's ownership",
-			"Do not execute an absent or unknown helper",
-			"AUTO_UPDATE.md#manual-rollback", "Keep the original v5 data and keys",
-			"Never start the old server on", "live migrated data.",
-			"older server can also overwrite token records it cannot read",
-		)
-		content, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		for _, shortcut := range []string{"/bin/update --version", "./scripts/install.sh --version"} {
-			if strings.Contains(string(content), shortcut) {
-				t.Fatalf("%s must not restore an unqualified migration shortcut %q", path, shortcut)
-			}
-		}
-	}
+	// The migration guide's own wording is checked by the guide test suites,
+	// which also run when only guides change. Go tests do not.
 
 	renderer, err := os.ReadFile(repoFile("scripts", "release_control", "render_release_body.py"))
 	if err != nil {

@@ -176,6 +176,7 @@ class Receivers(ExitStack):
         super().__init__()
         self.mode = {}
         self.records = []
+        self.email_bodies = []
         self.lock = threading.RLock()
         self.start = time.monotonic()
         self.release = threading.Event()
@@ -310,6 +311,8 @@ class HTTP(BaseHTTPRequestHandler):
         row["bytes"] = len(raw)
         row["test"] = self.headers.get("User-Agent", "").endswith("(Test)")
         row["eventId"] = self.headers.get("X-Pulse-Event-ID")
+        if channel == "ntfy":
+            row["sequenceId"] = self.headers.get("X-Sequence-ID")
         mode = lab.verdict(row)
         if mode in ("close", "lost-ack"):
             return
@@ -391,6 +394,9 @@ class SMTP(socketserver.StreamRequestHandler):
                     and "oncall@receiver.test" in str(mail["To"])
                     and mail["Message-ID"] is not None
                 )
+                html = mail.get_body(preferencelist=("html",))
+                if html is not None:
+                    lab.email_bodies.append(html.get_content())
                 row = lab.record("email", text, valid=valid)
                 row["messageId"] = str(mail["Message-ID"])
                 row["bytes"] = sum(map(len, parts))

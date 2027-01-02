@@ -251,7 +251,7 @@ const LOAD_ALERTS =
 
 const STORAGE_ALERTS =
   /disk|storage|zfs|raid|smart|usage|forecast|backup|snapshot|dataset|pool|ceph|parity/i;
-const FULLNESS_ALERTS = /^(usage|disk|forecast|disk-forecast)$/i;
+const FULLNESS_ALERTS = /^(usage|disk|disk-usage|forecast|disk-forecast)$/i;
 const DISK_FAULT_ALERTS = /^disk-(health|wearout)$/;
 const STRAIN_ALERTS = /^(queue|quarantine)-/i;
 
@@ -342,6 +342,14 @@ const unreadText = (resource: Resource | undefined): string | null => {
   return cause ? `Pulse can't read it: ${cause}` : "Pulse can't read it";
 };
 
+/**
+ * Kubernetes still answers for a node it calls not ready, and after five minutes
+ * that opens a warning. Until then, or while the node is cordoned and gets no
+ * alert, it must not rank above the same node once the alert is open.
+ */
+const isNotReadyNode = (resource: Resource): boolean =>
+  resource.type === 'k8s-node' && resource.kubernetes?.ready === false;
+
 /** What a physical disk says is wrong with itself, in words. */
 const diskFault = (resource: Resource): string | undefined => {
   if (resource.type !== 'physical_disk') return undefined;
@@ -358,8 +366,16 @@ const deviceName = (path: unknown): string =>
 
 const mountOf = (alert: Alert): string => clean(alert.metadata?.mountpoint as string | undefined);
 
-const isReading = (type: string): type is SummaryReading =>
-  type === 'cpu' || type === 'memory' || type === 'disk' || type === 'temperature';
+const readingOfAlert = (type: string): SummaryReading | null => {
+  const base = type
+    .trim()
+    .toLowerCase()
+    .replace(/^requested-/, '');
+  if (base === 'cpu' || base === 'memory' || base === 'disk' || base === 'temperature') return base;
+  if (base === 'docker-container-memory-limit') return 'memory';
+  if (base === 'disk-usage' || base === 'usage') return 'disk';
+  return null;
+};
 
 /** A row shows one of a thing's disks. True unless the alert is about another. */
 const isShownDisk = (resource: Resource, alert: Alert): boolean => {
@@ -547,8 +563,8 @@ export function buildSummaryModel(input: SummaryInput): SummaryModel {
   const failingDisks = new Set<string>();
   const alarms = new Map<string, NonNullable<SummaryGuest['alarms']>>();
   const raise = (thing: Resource | undefined, alert: Alert) => {
-    const reading = alert.type.toLowerCase();
-    if (!thing || !isReading(reading)) return;
+    const reading = readingOfAlert(alert.type);
+    if (!thing || !reading) return;
     // The row shows one disk. An alert about another one is not about it.
     if (reading === 'disk' && !isShownDisk(thing, alert)) return;
     // Back to normal, and the alert only waits to be sure it stays there.
@@ -657,7 +673,8 @@ export function buildSummaryModel(input: SummaryInput): SummaryModel {
   const marked = resources.flatMap((source) => {
     const resource = mounts.get(source.id) ?? source;
     if (resource.type === 'docker-task' || explained.has(resource.id)) return [];
-    const tone = toneOf(resolveMapHealth(source, Boolean(map.liveSamplesExpired)));
+    const mark = toneOf(resolveMapHealth(source, Boolean(map.liveSamplesExpired)));
+    const tone = mark === 'critical' && isNotReadyNode(source) ? 'warning' : mark;
     if (tone !== 'critical' && tone !== 'warning') return [];
     const codes = (source.health?.reasons ?? []).map((reason) => reason.code);
     if (codes.some((code) => code.endsWith('_alert'))) return [];
@@ -829,7 +846,7 @@ export function buildSummaryModel(input: SummaryInput): SummaryModel {
     (b.sinceMs ?? 0) - (a.sinceMs ?? 0);
   const lastSeen = (id: string) => {
     const resource = byId.get(id);
-    if (resource?.status !== 'offline') return undefined;
+    if (resource?.status !== 'offline' || isNotReadyNode(resource)) return undefined;
     const seen = parseStandaloneTimestampMs(resource.lastSeen);
     return seen && seen <= nowMs ? seen : undefined;
   };
@@ -1000,7 +1017,9 @@ export function buildSummaryModel(input: SummaryInput): SummaryModel {
     const resource = byId.get(pool.id);
     const alerts = resource ? getAlertsForUnifiedResource(resource, activeAlerts, true) : [];
     const forecast = alerts.find((alert) => getStorageAlertForecastDaysToFull(alert) !== null);
-    const full = alerts.find((alert) => !alert.acknowledged && FULLNESS_ALERTS.test(alert.type));
+    const full = alerts.find(
+      (alert) => !alert.acknowledged && FULLNESS_ALERTS.test(alert.type.replace(/^requested-/, '')),
+    );
     const tone = toneOfThing(pool.id, pool.health);
     const fault = pool.rebuildInProgress
       ? 'Rebuilding'
@@ -1028,7 +1047,7 @@ export function buildSummaryModel(input: SummaryInput): SummaryModel {
     const tone = toneOfThing(host.id, host.health);
     if (!resource || tone === 'quiet' || isOff(host.id, tone)) return;
     const alerts = getAlertsForUnifiedResource(resource, activeAlerts, true).filter(
-      (alert) => !alert.acknowledged && alert.type === 'disk',
+      (alert) => !alert.acknowledged && readingOfAlert(alert.type) === 'disk',
     );
     for (const { mountpoint, total, used, usage } of ownDisks(host, resource)) {
       const mount = clean(mountpoint);

@@ -378,6 +378,9 @@ describe('Pulse system-alert overview scope', () => {
       <AlertOverviewAlertCard alert={alert} state={state} timelineState={timelineState} />
     ));
     expect(screen.getByText('Disk Write 240 MB/s')).toHaveClass('@3xs/reading:hidden');
+    expect(screen.getByText('Disk Write 240 MB/s · Above 200 MB/s')).toHaveClass(
+      '@3xs/reading:inline',
+    );
     openAlertRows();
     expect(screen.getByText('Disk Write 240 MB/s, above the 200 MB/s alert level')).toBeVisible();
     expect(screen.queryByText('Disk Write')).toBeNull();
@@ -1103,6 +1106,23 @@ describe('Pulse system-alert overview scope', () => {
 
       expect(loadIncidentTimeline).not.toHaveBeenCalled();
       setOrgID('default');
+    });
+
+    it('shows the fallback Alert level for docker-container-memory-limit and disk-temperature alerts without metricStatus', () => {
+      const memoryLimit = makeSystemAlert('docker-container-memory-limit', {
+        id: 'docker-mem-limit-1',
+        resourceId: 'docker:host-1/redis',
+        resourceName: 'redis',
+        threshold: 85,
+        value: 94,
+        message: 'Container redis memory usage reached 94% of limit',
+        metadata: { resourceType: 'app-container', platformType: 'docker' },
+      });
+      render(() => (
+        <AlertOverviewAlertCard alert={memoryLimit} state={state} timelineState={timelineState} />
+      ));
+      openAlertRows();
+      expect(screen.getByText('Alert level 85%')).toBeVisible();
     });
   });
 });

@@ -1,11 +1,16 @@
 import { t } from '@/i18n';
 import type { NotificationDeliveryLogEntry } from '@/api/notifications';
+import {
+  notificationConnectionIssue,
+  type NotificationConnectionIssue,
+} from '@/utils/notificationConnectionIssue';
+import {
+  notificationEmailRefusal,
+  type NotificationEmailRefusal,
+} from '@/utils/notificationEmailRefusal';
 import type { NotificationMinimumSeverity } from '@/utils/notificationMinimumSeverity';
-export const ALERT_DESTINATIONS_CONFIG_LOAD_ERROR =
-  'Unable to load notification settings. Your existing configuration could not be retrieved.';
+export const ALERT_DESTINATIONS_CONFIG_LOAD_ERROR = 'Unable to load notification settings.';
 export const ALERT_DESTINATIONS_WEBHOOK_LOAD_ERROR = 'Unable to load webhook settings.';
-export const ALERT_DESTINATIONS_LOAD_ERROR_RISK_NOTICE =
-  'Destination details and controls stay hidden until saved settings can be read. Retry to check access.';
 export const ALERT_DESTINATIONS_RETRY_LABEL = 'Retry';
 export const ALERT_DESTINATIONS_RETRYING_LABEL = 'Retrying…';
 export const ALERT_DESTINATIONS_ENABLED_LABEL = 'Enabled';
@@ -48,14 +53,9 @@ export const ALERT_DESTINATIONS_APPRISE_CONFIG_KEY_PLACEHOLDER = 'default';
 export const ALERT_DESTINATIONS_APPRISE_CONFIG_KEY_HELP = 'Sends to /notify/<key>.';
 export const ALERT_DESTINATIONS_APPRISE_API_KEY_LABEL = 'API key';
 export const ALERT_DESTINATIONS_APPRISE_API_KEY_PLACEHOLDER = 'Optional API key';
-export const ALERT_DESTINATIONS_APPRISE_API_KEY_SAVED_PLACEHOLDER =
-  'Saved. Leave blank to keep the current key';
-export const ALERT_DESTINATIONS_APPRISE_API_KEY_HELP = 'Enter a key if your server requires one.';
-export const ALERT_DESTINATIONS_APPRISE_API_KEY_SAVED_HELP =
-  'Saved. Changing the server URL or allowing self-signed certificates requires entering the API key again.';
 export const ALERT_DESTINATIONS_APPRISE_API_KEY_HEADER_LABEL = 'API key header';
-export const ALERT_DESTINATIONS_APPRISE_API_KEY_HEADER_PLACEHOLDER = 'X-API-KEY';
-export const ALERT_DESTINATIONS_APPRISE_API_KEY_HEADER_HELP = 'Defaults to X-API-KEY.';
+export const ALERT_DESTINATIONS_APPRISE_API_KEY_HEADER_DEFAULT = 'X-API-KEY';
+export const ALERT_DESTINATIONS_APPRISE_API_KEY_HEADER_HELP = `Defaults to ${ALERT_DESTINATIONS_APPRISE_API_KEY_HEADER_DEFAULT}.`;
 export const ALERT_DESTINATIONS_APPRISE_TLS_LABEL = 'TLS verification';
 export const ALERT_DESTINATIONS_APPRISE_TLS_CHECKBOX_LABEL = 'Allow self-signed certificates';
 export const ALERT_DESTINATIONS_APPRISE_TLS_HELP =
@@ -74,7 +74,7 @@ export const ALERT_DESTINATIONS_APPRISE_MISSING_SERVER_URL_ERROR =
 export const ALERT_DESTINATIONS_APPRISE_INVALID_SERVER_URL_ERROR =
   'Apprise server URL must start with http:// or https://.';
 export const ALERT_DESTINATIONS_APPRISE_API_KEY_REENTRY_ERROR =
-  'Changing the Apprise server URL or allowing self-signed certificates requires entering the API key again.';
+  'Apprise server changed. Enter the API key again.';
 const ALERT_DESTINATIONS_APPRISE_ONLY_DASH_TARGETS_ERROR =
   'Targets starting with "-" are discarded by Pulse for CLI security. Add a valid Apprise URL, or saving will disable Apprise.';
 const ALERT_DESTINATIONS_APPRISE_SOME_DASH_TARGETS_WARNING =
@@ -101,8 +101,6 @@ const ALERT_DESTINATIONS_DELIVERY_REVIEW_LABEL = 'Review delivery activity';
 
 export const getAlertDestinationsConfigLoadError = () => ALERT_DESTINATIONS_CONFIG_LOAD_ERROR;
 export const getAlertDestinationsWebhookLoadError = () => ALERT_DESTINATIONS_WEBHOOK_LOAD_ERROR;
-export const getAlertDestinationsLoadErrorBanner = (message: string) =>
-  `${message} ${ALERT_DESTINATIONS_LOAD_ERROR_RISK_NOTICE}`;
 export const getAlertDestinationsRetryLabel = (isRetrying: boolean) =>
   isRetrying ? ALERT_DESTINATIONS_RETRYING_LABEL : ALERT_DESTINATIONS_RETRY_LABEL;
 export const getAlertDestinationsStatusLabel = (enabled: boolean) =>
@@ -445,7 +443,7 @@ export function getAlertDestinationsAppriseApiKeyHeaderIssue(rawHeader: string):
   return null;
 }
 
-export function getAlertDestinationsAppriseApiKeyIssue(config: {
+interface AppriseApiKeyState {
   enabled?: boolean;
   mode: 'cli' | 'http';
   serverUrl: string;
@@ -454,22 +452,35 @@ export function getAlertDestinationsAppriseApiKeyIssue(config: {
   skipTlsVerify: boolean;
   savedServerUrl?: string;
   savedSkipTlsVerify?: boolean;
-}): string | null {
+}
+
+export function getAlertDestinationsAppriseApiKeyIssue(config: AppriseApiKeyState): string | null {
   if (config.mode !== 'http') return null;
   if (hasAppriseControlChar(config.apiKey)) {
     return 'Apprise API key cannot contain control characters or line breaks.';
   }
-  if (config.enabled === false || !config.hasApiKey || config.apiKey.trim() !== '') return null;
-  if (config.savedServerUrl === undefined) return null;
+  return config.enabled === false ? null : savedAppriseApiKeyIssue(config);
+}
 
-  const trimmedServerUrl = config.serverUrl.trim();
-  if (!trimmedServerUrl || getAlertDestinationsAppriseServerUrlIssue(trimmedServerUrl)) {
+export function getAlertDestinationsAppriseApiKeyHint(config: AppriseApiKeyState): string | null {
+  if (config.mode !== 'http' || !config.hasApiKey || config.apiKey) return null;
+  if (!isValidAppriseServerUrl(config.serverUrl) || savedAppriseApiKeyIssue(config)) return null;
+  return 'Leave blank to keep the saved API key.';
+}
+
+function savedAppriseApiKeyIssue(config: AppriseApiKeyState): string | null {
+  if (!config.hasApiKey || config.apiKey.trim() !== '' || config.savedServerUrl === undefined) {
     return null;
   }
+  const trimmedServerUrl = config.serverUrl.trim();
+  if (!isValidAppriseServerUrl(trimmedServerUrl)) return null;
 
-  const tlsRelaxed = config.skipTlsVerify && config.savedSkipTlsVerify === false;
-  const originChanged = !appriseServerUrlKeepsOrigin(config.savedServerUrl, trimmedServerUrl);
-  return tlsRelaxed || originChanged ? ALERT_DESTINATIONS_APPRISE_API_KEY_REENTRY_ERROR : null;
+  if (!appriseServerUrlKeepsOrigin(config.savedServerUrl, trimmedServerUrl)) {
+    return ALERT_DESTINATIONS_APPRISE_API_KEY_REENTRY_ERROR;
+  }
+  return config.skipTlsVerify && config.savedSkipTlsVerify === false
+    ? 'Turn off “Allow self-signed certificates” to keep the saved API key.'
+    : null;
 }
 
 export const isValidAppriseServerUrl = (serverUrl: string) =>
@@ -549,22 +560,38 @@ export function getAlertDestinationsAppriseValidationError(
 
 export const getAlertDestinationsEmailTestFailure = () => ALERT_DESTINATIONS_EMAIL_TEST_FAILURE;
 export const getAlertDestinationsAppriseTestFailure = () => ALERT_DESTINATIONS_APPRISE_TEST_FAILURE;
-export const getAlertDestinationsDeliveryHealthTitle = (status: 'degraded' | 'unavailable') =>
-  status === 'degraded'
-    ? ALERT_DESTINATIONS_DELIVERY_DEGRADED_TITLE
-    : ALERT_DESTINATIONS_DELIVERY_UNAVAILABLE_TITLE;
 
-type AlertDestinationsDeliveryHealthInput = {
+type DeliveryHealthStatus = {
   status: 'degraded' | 'unavailable';
+  storageUnsettled?: boolean;
+  configurationUnavailable?: boolean;
+  storageBootstrapUnavailable?: boolean;
+  occurrenceUnavailable?: boolean;
+};
+
+const storageWarning = 'Pulse cannot save delivery records';
+
+function storageIsOnlyCause(input: DeliveryHealthStatus) {
+  return (
+    input.storageUnsettled &&
+    !input.configurationUnavailable &&
+    !input.storageBootstrapUnavailable &&
+    !input.occurrenceUnavailable
+  );
+}
+
+export function getAlertDestinationsDeliveryHealthTitle(input: DeliveryHealthStatus) {
+  if (input.status === 'degraded') return ALERT_DESTINATIONS_DELIVERY_DEGRADED_TITLE;
+  if (input.occurrenceUnavailable && input.storageUnsettled) return 'Delivery paused';
+  return storageIsOnlyCause(input) ? storageWarning : ALERT_DESTINATIONS_DELIVERY_UNAVAILABLE_TITLE;
+}
+
+type AlertDestinationsDeliveryHealthInput = DeliveryHealthStatus & {
   failed: number;
   deadLetter: number;
   retrying?: number;
   completedRetentionDays: number;
   deadLetterRetentionDays: number;
-  storageUnsettled?: boolean;
-  configurationUnavailable?: boolean;
-  storageBootstrapUnavailable?: boolean;
-  occurrenceUnavailable?: boolean;
   canReviewDeliveryActivity?: boolean;
   canManageQueue?: boolean;
 };
@@ -784,14 +811,23 @@ function getUnavailableDeliveryDescription(
   if (input.storageBootstrapUnavailable || input.configurationUnavailable) {
     causes.push('Existing queued notifications are paused. New notifications are not queued.');
   }
-  if (input.occurrenceUnavailable) {
+  if (input.occurrenceUnavailable && input.storageUnsettled) {
+    causes.push(
+      'Pulse cannot verify active alerts or save delivery records.',
+      input.canManageQueue === false
+        ? 'Ask an administrator to check server logs, disk space and write permissions.'
+        : 'Check server logs, disk space and write permissions, then refresh.',
+    );
+  } else if (input.occurrenceUnavailable) {
     causes.push(
       'Delivery is paused until Pulse can verify active alerts. Check the alerts and server logs, then refresh.',
     );
-  }
-  if (input.storageUnsettled) {
+  } else if (input.storageUnsettled) {
+    if (!storageIsOnlyCause(input)) causes.push(storageWarning + '.');
     causes.push(
-      'Pulse is waiting to save notification delivery records. Check server storage and logs, then refresh.',
+      input.canManageQueue === false
+        ? 'Ask an administrator to check server disk space and write permissions.'
+        : 'Check server disk space and write permissions, then refresh.',
     );
   }
   if (causes.length === 0) {
@@ -805,9 +841,9 @@ function getUnavailableDeliveryDescription(
   }
   if (input.failed + input.deadLetter > 0) {
     causes.push(
-      input.canManageQueue === false
+      input.canManageQueue === false && !input.storageUnsettled
         ? retainedFailuresForViewer(input)
-        : `${getRetainedDeliveryOutcomes(input)}. You can retry or dismiss these failures.`,
+        : `${getRetainedDeliveryOutcomes(input)}.`,
     );
   }
   return causes.join(' ');
@@ -884,14 +920,11 @@ export const getAlertDestinationsHeldEventsLoading = () =>
   'Loading held and deferred notifications...';
 export const getAlertDestinationsDeliveryLogTitle = () => ALERT_DESTINATIONS_DELIVERY_LOG_TITLE;
 
-// The test-send caveat matters: test messages skip the queue entirely, so a
-// user who sends a test and then checks this log would otherwise read its
-// absence as a delivery failure.
 export function getAlertDestinationsDeliveryLogDescription(
   completedRetentionDays: number,
   deadLetterRetentionDays: number,
 ) {
-  return `Pulse keeps completed attempts for ${completedRetentionDays} days and stopped retries for ${deadLetterRetentionDays} days. Test messages bypass the queue.`;
+  return `Pulse keeps completed attempts for ${completedRetentionDays} days and stopped retries for ${deadLetterRetentionDays} days. A retry after a lost reply can send a second copy.`;
 }
 
 export function getAlertDestinationsDeliveryLogEmpty() {
@@ -903,6 +936,9 @@ export function getAlertDestinationsDeliveryLogUnavailable(includeHeld = false) 
     ? 'Could not load delivery activity. Refresh to try again.'
     : ALERT_DESTINATIONS_DELIVERY_LOG_UNAVAILABLE;
 }
+
+// A later success says nothing about whether the first attempt arrived.
+const POSSIBLE_DUPLICATE = 'Possible duplicate';
 
 type AlertDeliveryLogOutcome = 'sent' | 'retry' | 'failed' | 'dead_letter' | 'cancelled';
 
@@ -936,6 +972,101 @@ export function getAlertDeliveryLogOutcomeLabel(
   }
 }
 
+export const PARTIAL_EMAIL_LABEL = 'Sent to some';
+const PARTIAL_EMAIL_CODE = 'some_recipients_refused';
+
+type DeliveryEvidence = Pick<
+  NotificationDeliveryLogEntry,
+  'failureClass' | 'connectionIssue' | 'emailRefusal' | 'followUp'
+> & {
+  type?: string;
+  success?: boolean;
+  outcome?: string;
+  reason?: string;
+};
+
+// A successful SMTP transaction can still have a rejected recipient.
+// A rejection alone, or the text of a server response, cannot establish that.
+export function isPartialEmailDelivery(entry: DeliveryEvidence) {
+  if (entry.failureClass !== 'rejected') return false;
+  if (entry.reason === PARTIAL_EMAIL_CODE) return !entry.type || entry.type === 'email';
+  return (
+    entry.success === true &&
+    entry.outcome === 'sent' &&
+    (entry.type === 'email' || entry.type === 'email_resolved')
+  );
+}
+
+// The filter still describes the whole class. Each attempt can narrow
+// that down using the reply or connection problem the sender recorded.
+export function getAlertDeliveryLogDiagnosis(entry: DeliveryEvidence) {
+  const { failureClass, followUp, connectionIssue, type } = entry;
+  if (isPartialEmailDelivery(entry)) {
+    return {
+      label: PARTIAL_EMAIL_LABEL,
+      step: 'Send a test email to check for refused addresses.',
+    };
+  }
+  if (failureClass === 'rejected' && (type === 'email' || type === 'email_resolved')) {
+    switch (entry.emailRefusal) {
+      case 'sender':
+        return {
+          label: 'Sender refused',
+          step: 'Use a From address this mail server allows.',
+        };
+      case 'recipient':
+        return {
+          label: 'Recipient refused',
+          step: 'Check the recipient addresses and sending permissions.',
+        };
+      case 'message':
+        return {
+          label: 'Message refused',
+          step: 'Check the mail server’s size limit and content rules.',
+        };
+    }
+  }
+  if (failureClass === 'connectivity') {
+    if ((type === 'email' || type === 'email_resolved') && entry.emailRefusal === 'recipient') {
+      return {
+        label: 'Recipient refused',
+        step: 'Connection lost before delivery. Check the recipient list.',
+      };
+    }
+    switch (connectionIssue) {
+      case 'dns':
+        return {
+          label: 'Name lookup failed',
+          step: 'Check the hostname and DNS on the Pulse server.',
+        };
+      case 'refused':
+        return {
+          label: 'Connection refused',
+          step: 'Check that the service is running on the configured port.',
+        };
+      case 'timeout':
+        return {
+          label: 'Timed out',
+          step:
+            type === 'apprise' || type === 'apprise_resolved'
+              ? 'Check for the message, then check the Apprise targets and timeout.'
+              : 'Check for the message, then check how quickly the service responds.',
+        };
+      case 'interrupted':
+        return {
+          label: followUp === 'sent' ? POSSIBLE_DUPLICATE : 'No complete reply',
+          step: 'Check for the message before retrying.',
+        };
+    }
+  }
+  return {
+    label: getAlertDeliveryLogFailureClassLabel(failureClass ?? 'unknown', followUp),
+    step: type
+      ? getAlertDeliveryLogNextStep(failureClass ?? 'unknown', type)
+      : getAlertDeliveryLogFailureClassGuidance(failureClass ?? 'unknown'),
+  };
+}
+
 export function getAlertDeliveryLogFailureClassLabel(
   failureClass: string,
   followUp?: NotificationDeliveryLogEntry['followUp'],
@@ -948,8 +1079,7 @@ export function getAlertDeliveryLogFailureClassLabel(
     configuration: 'Configuration problem',
     rejected: 'Rejected by destination',
     server_error: 'Destination server error',
-    // If the final mail reply was lost, only the retry has a confirmed outcome.
-    unknown: followUp === 'sent' ? 'Earlier attempt unconfirmed' : 'Delivery unconfirmed',
+    unknown: followUp === 'sent' ? POSSIBLE_DUPLICATE : 'Delivery unconfirmed',
   };
   return labels[failureClass] ?? labels.unknown;
 }
@@ -979,7 +1109,7 @@ export function getAlertDeliveryLogNextStep(failureClass: string, type: string) 
       return 'Check the address and required fields in the destination settings.';
     case 'rejected':
       return email
-        ? 'Check the recipient address and the mail server’s message size limit.'
+        ? 'Check the sender, recipients and message size limit.'
         : 'Check the destination URL, message format and size limit.';
     case 'server_error':
       if (apprise) {
@@ -1005,6 +1135,9 @@ export type AlertDestinationTestFailureClass =
 export type AlertDestinationTestResult = {
   detail?: string;
   failureClass?: AlertDestinationTestFailureClass | null;
+  connectionIssue?: NotificationConnectionIssue;
+  emailRefusal?: NotificationEmailRefusal;
+  someRecipientsRefused?: boolean;
   staleAfterEdit?: boolean;
 } & ({ status: 'success' | 'paused'; message?: string } | { status: 'error'; message: string });
 
@@ -1043,16 +1176,26 @@ export function beginAlertDestinationTest(
       return createAlertDestinationTestSentResult(type, changed ? !enabled : paused);
     },
     failed(error: unknown, fallback: string) {
-      const { message, detail, failureClass } = (error ?? {}) as {
+      const { message, detail, failureClass, connectionIssue, code, emailRefusal } = (error ??
+        {}) as {
+        code?: unknown;
         message?: string;
         detail?: string;
         failureClass?: string;
+        connectionIssue?: unknown;
+        emailRefusal?: unknown;
       };
       const result = createAlertDestinationTestErrorResult(
         message || fallback,
         detail,
         failureClass,
+        connectionIssue,
       );
+      if (type === 'email' && result.failureClass === 'rejected' && code === PARTIAL_EMAIL_CODE) {
+        result.someRecipientsRefused = true;
+      } else if (type === 'email') {
+        result.emailRefusal = notificationEmailRefusal(result.failureClass, emailRefusal);
+      }
       return edited ? markAlertDestinationTestResultEdited(result) : result;
     },
   };
@@ -1071,7 +1214,7 @@ export function getAlertEmailTestGuidance(
   result: AlertDestinationTestResult,
   surface: AlertEmailTestGuidanceSurface = 'advanced',
 ): string | undefined {
-  if (result.status !== 'error') return undefined;
+  if (result.status !== 'error' || result.someRecipientsRefused) return undefined;
   if (!EMAIL_STARTTLS_REFUSED.test(`${result.message} ${result.detail ?? ''}`)) return undefined;
   const securityStep =
     surface === 'inline'
@@ -1080,6 +1223,21 @@ export function getAlertEmailTestGuidance(
         ? 'Choose Another mail server above and set Security to TLS/SSL'
         : 'Under Show advanced options, set Security to TLS/SSL';
   return `This mail server does not accept STARTTLS. ${securityStep} if the server offers it. Choose None only for a server on a network you trust, because the message and password are then sent unencrypted.`;
+}
+
+const PRIVATE_ADDRESS_BLOCKED =
+  /(?:resolves to private IP (\S+?); )?private networks are not allowed by default/i;
+export const PRIVATE_WEBHOOK_SETTINGS_URL = '/settings/system-network';
+
+/** Name the one setting that lets Pulse reach a receiver on the user's own network. */
+export function getAlertPrivateAddressDiagnosis(result: AlertDestinationTestResult) {
+  if (result.status !== 'error' || result.failureClass !== 'configuration') return undefined;
+  const blocked = PRIVATE_ADDRESS_BLOCKED.exec(`${result.message} ${result.detail ?? ''}`);
+  if (!blocked) return undefined;
+  return {
+    label: 'Private address blocked',
+    step: `Pulse does not send to private addresses until you allow them. If you trust this receiver, add ${blocked[1] ?? 'its address'} to the allowed private IP ranges, save, then test again.`,
+  };
 }
 
 export const ALERT_DESTINATION_TEST_PASSED_LABEL = 'Test passed';
@@ -1128,7 +1286,9 @@ export function createAlertDestinationTestErrorResult(
   message: string,
   detail?: string,
   failureClass?: unknown,
+  connectionIssue?: unknown,
 ): AlertDestinationTestResult {
+  const normalized = normalizeAlertDestinationTestFailureClass(failureClass);
   const trimmedMessage = message.trim() || 'Test notification failed.';
   const trimmedDetail = detail?.trim() || '';
   const distinctDetail =
@@ -1137,7 +1297,8 @@ export function createAlertDestinationTestErrorResult(
     status: 'error',
     message: trimmedMessage,
     detail: distinctDetail,
-    failureClass: normalizeAlertDestinationTestFailureClass(failureClass),
+    failureClass: normalized,
+    connectionIssue: notificationConnectionIssue(normalized, connectionIssue),
   };
 }
 

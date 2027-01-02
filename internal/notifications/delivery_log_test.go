@@ -1,6 +1,13 @@
 package notifications
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -8,6 +15,144 @@ import (
 	"github.com/rcourtman/pulse-go-rewrite/internal/operationaltrust"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGetDeliveryLogKeepsTheConnectionIssueAfterRestart(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Now()
+	q := newQuietReplayQueue(t, dir, &now)
+	row := &QueuedNotification{
+		ID: "network", Type: "webhook", Config: []byte(`{}`),
+		Alerts: []*alerts.Alert{{ID: "cpu"}},
+	}
+	require.NoError(t, q.Enqueue(row))
+	row.Status = QueueStatusPending
+	attempts := []struct {
+		err   error
+		class NotificationFailureClass
+		issue string
+	}{
+		{&net.DNSError{Err: "connection refused", IsTimeout: true}, NotificationFailureConnectivity, "dns"},
+		{&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, NotificationFailureConnectivity, "refused"},
+		{context.DeadlineExceeded, NotificationFailureConnectivity, "timeout"},
+		{io.EOF, NotificationFailureConnectivity, "interrupted"},
+		{&webhookResponseReadError{status: 200, cause: io.ErrUnexpectedEOF}, NotificationFailureConnectivity, "interrupted"},
+		{safeAppriseError("read response", io.ErrUnexpectedEOF), NotificationFailureConnectivity, "interrupted"},
+		{FailWithClassAndHTTPStatus(ClassFromHTTPStatus(408), 408, 0, io.ErrUnexpectedEOF), NotificationFailureConnectivity, ""},
+		{FailWithClassAndHTTPStatus(ClassFromHTTPStatus(421), 421, 0, io.ErrUnexpectedEOF), NotificationFailureConnectivity, ""},
+		{FailWithClass(NotificationFailureConnectivity, errors.New("dns timeout: connection refused")), NotificationFailureConnectivity, ""},
+		{FailWithClass(NotificationFailureAuthentication, io.ErrUnexpectedEOF), NotificationFailureAuthentication, ""},
+		{&EmailAcceptanceUnconfirmedError{Err: io.EOF}, NotificationFailureUnknown, ""},
+	}
+	for i, attempt := range attempts {
+		row.Attempts = i + 1
+		require.NoError(t, q.RecordAuditError(row, false, fmt.Errorf("wrapped: %w", attempt.err)))
+	}
+	row.Status = QueueStatusSent
+	row.Attempts++
+	require.NoError(t, q.RecordAuditError(row, true, nil))
+	require.NoError(t, q.db.Close())
+
+	reopened := newQuietReplayQueue(t, dir, &now)
+	entries, err := reopened.GetDeliveryLog(now.Add(-time.Hour), 20)
+	require.NoError(t, err)
+	require.Len(t, entries, len(attempts)+1)
+	require.True(t, entries[0].Success)
+	require.Empty(t, entries[0].ConnectionIssue)
+	for _, entry := range entries[1:] {
+		want := attempts[entry.Attempts-1]
+		require.Equal(t, string(want.class), entry.FailureClass)
+		require.Equal(t, want.issue, entry.ConnectionIssue, "attempt %d", entry.Attempts)
+		require.Equal(t, "sent", entry.FollowUp)
+	}
+}
+
+func TestGetDeliveryLogKeepsTheEmailRefusalAfterRestart(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Now()
+	q := newQuietReplayQueue(t, dir, &now)
+	cfg, accepted := partialSMTPReceiver(t)
+	cases := []struct {
+		from, to string
+		class    NotificationFailureClass
+		refusal  string
+	}{
+		{"refused", "ops", NotificationFailureRejected, "sender"},
+		{"pulse", "gone", NotificationFailureRejected, "recipient"},
+		{"pulse", "banned", NotificationFailureRejected, "recipient"},
+		{"pulse", "nodata", NotificationFailureRejected, "message"},
+		{"pulse", "oversize", NotificationFailureRejected, "message"},
+		{"pulse", "busy", NotificationFailureServerError, ""},
+		{"login", "ops", NotificationFailureAuthentication, ""},
+	}
+	expected := make(map[string]string)
+	for _, test := range cases {
+		cfg.From = test.from + "@example.test"
+		cfg.To = []string{test.to + "@example.test"}
+		err := newEmailDeliveryManager(cfg, cfg.To).sendEmailOnceWithOptions("test", "<p>test</p>", "test", nil, "")
+		require.Error(t, err)
+		require.Equal(t, test.class, ClassifyNotificationFailureError(err))
+		id := test.from + "-" + test.to
+		expected[id] = test.refusal
+		row := &QueuedNotification{
+			ID: id, Type: "email", Config: []byte(`{}`),
+			Alerts: []*alerts.Alert{{ID: "cpu"}},
+		}
+		require.NoError(t, q.Enqueue(row))
+		row.Status = QueueStatusDLQ
+		row.Attempts = 1
+		require.NoError(t, q.RecordAuditError(row, false, fmt.Errorf("wrapped: %w", err)))
+	}
+	plain := &QueuedNotification{ID: "text", Type: "email", Config: []byte(`{}`)}
+	require.NoError(t, q.Enqueue(plain))
+	require.NoError(t, q.RecordAuditError(plain, false, FailfWithClass(NotificationFailureRejected, "MAIL FROM failed: 550")))
+	require.Empty(t, accepted)
+	require.NoError(t, q.db.Close())
+
+	reopened := newQuietReplayQueue(t, dir, &now)
+	entries, err := reopened.GetDeliveryLog(now.Add(-time.Hour), 20)
+	require.NoError(t, err)
+	require.Len(t, entries, len(cases)+1)
+	for _, entry := range entries {
+		body, err := json.Marshal(entry)
+		require.NoError(t, err)
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(body, &result))
+		if want := expected[entry.NotificationID]; want != "" {
+			require.Equal(t, want, result["emailRefusal"], "row %s", entry.NotificationID)
+			require.NotContains(t, entry.ErrorMessage, "wrapped:")
+			require.Regexp(t, "55[02]", entry.ErrorMessage)
+		} else {
+			require.NotContains(t, result, "emailRefusal")
+		}
+	}
+}
+
+func TestGetDeliveryLogUpgradesWithoutGuessingAtOldErrors(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Now()
+	q := newQuietReplayQueue(t, dir, &now)
+	row := &QueuedNotification{ID: "old", Type: "email", Config: []byte(`{}`)}
+	require.NoError(t, q.Enqueue(row))
+	require.NoError(t, q.RecordAudit(row, false, "connection refused"))
+	_, err := q.db.Exec("ALTER TABLE notification_audit DROP COLUMN connection_issue")
+	require.NoError(t, err)
+	_, err = q.db.Exec("ALTER TABLE notification_audit DROP COLUMN email_refusal")
+	require.NoError(t, err)
+	require.NoError(t, q.db.Close())
+
+	reopened := newQuietReplayQueue(t, dir, &now)
+	entries, err := reopened.GetDeliveryLog(now.Add(-time.Hour), 10)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, "connectivity", entries[0].FailureClass)
+	data, err := json.Marshal(entries[0])
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "connectionIssue")
+	require.NotContains(t, string(data), "emailRefusal")
+}
 
 func TestGetDeliveryLogKeepsFailuresWithTheirLaterDisposition(t *testing.T) {
 	t.Parallel()

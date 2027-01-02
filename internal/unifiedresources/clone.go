@@ -168,6 +168,7 @@ func cloneProxmoxData(in *ProxmoxData) *ProxmoxData {
 	out.NetworkInterfaces = cloneNetworkInterfaces(in.NetworkInterfaces)
 	out.Disks = cloneShallowSlice(in.Disks)
 	out.Accelerators = cloneStringSlice(in.Accelerators)
+	out.DiskVolumes = cloneStringSlice(in.DiskVolumes)
 	out.DockerCheckedAt = cloneTimePtr(in.DockerCheckedAt)
 	out.TemperatureMonitoringEnabled = cloneBoolPtr(in.TemperatureMonitoringEnabled)
 	out.PendingUpdatesCheckedAt = cloneTimePtr(in.PendingUpdatesCheckedAt)
@@ -562,6 +563,7 @@ func cloneK8sData(in *K8sData) *K8sData {
 		return nil
 	}
 	out := *in
+	out.Ready = cloneBoolPtr(in.Ready)
 	out.Roles = cloneStringSlice(in.Roles)
 	out.Temperature = cloneFloat64Ptr(in.Temperature)
 	out.Labels = cloneStringMap(in.Labels)
@@ -1444,6 +1446,7 @@ func (a *resourceCloneArena) cloneProxmoxData(in *ProxmoxData) *ProxmoxData {
 	out.NetworkInterfaces = a.cloneNetworkInterfaces(in.NetworkInterfaces)
 	out.Disks = cloneArenaSlice(&a.disks, in.Disks, a.cap(1, 128), false)
 	out.Accelerators = a.cloneStringSlice(in.Accelerators, false)
+	out.DiskVolumes = a.cloneStringSlice(in.DiskVolumes, false)
 	out.DockerCheckedAt = a.cloneTimePtr(in.DockerCheckedAt)
 	out.TemperatureMonitoringEnabled = a.cloneBoolPtr(in.TemperatureMonitoringEnabled)
 	out.PendingUpdatesCheckedAt = a.cloneTimePtr(in.PendingUpdatesCheckedAt)

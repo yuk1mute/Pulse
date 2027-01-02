@@ -15,6 +15,7 @@ const found = vi.hoisted(() => ({
   resources: [] as unknown[],
   findings: [] as unknown[],
   error: null as string | null,
+  approvalsLoading: false,
 }));
 const access = vi.hoisted(() => ({ canManage: true }));
 const build = vi.hoisted(() => ({ summary: false, preview: false, shown: true }));
@@ -32,6 +33,9 @@ vi.mock('@/stores/aiIntelligence', () => ({
     },
     get patrolFindingsError() {
       return found.error;
+    },
+    get approvalsLoading() {
+      return found.approvalsLoading;
     },
     patrolPendingApprovals: [],
     approvalsReadState: 'ready',
@@ -140,6 +144,7 @@ beforeEach(() => {
   found.findings = [];
   found.resources = [];
   found.error = null;
+  found.approvalsLoading = false;
   patrolRoundsStore.clear();
   api.getPatrolLog.mockResolvedValue([]);
   api.getPatrolRoundChecks.mockResolvedValue([]);
@@ -242,9 +247,72 @@ describe('what needs you', () => {
     expect(screen.queryByRole('button', { name: /This is fine/ })).toBeNull();
   });
 
-  it('says when nothing needs anybody', async () => {
+  it('gives the healthy answer once without an empty Needs you section', async () => {
     await show(PatrolRoundsPanel, round({ attention: 0, checks: [], resources: [] }));
     expect(screen.getByText('Everything Patrol checked is in order.')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Needs you' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull();
+  });
+
+  it('waits for a pending approval read before giving the healthy answer', async () => {
+    found.approvalsLoading = true;
+    await show(PatrolRoundsPanel, round({ attention: 0, checks: [], resources: [] }));
+    expect(screen.queryByText('Everything Patrol checked is in order.')).toBeNull();
+  });
+
+  it.each([false, true])(
+    'keeps a gap visible through recovery with Summary %s',
+    async (summary) => {
+      build.summary = summary;
+      const backup = { id: 'backup', ok: 3, notes: 0, attention: 0, unknown: 1 };
+      const gap = { summary: 'No backup information.', resource_ids: ['nas'] };
+      const checked = round({ attention: 0, resources: [], checks: [{ ...backup, gaps: [gap] }] });
+      await show(
+        () => (
+          <>
+            <PatrolRoundsPanel />
+            <PatrolChecksPanel />
+          </>
+        ),
+        checked,
+      );
+      const answer = () => screen.queryByText('Everything Patrol checked is in order.');
+      expect(answer()).toBeNull();
+      expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull();
+      expect(within(checkRow('backup')).getByText('1 not checked')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Backups' }));
+      expect(screen.getByText(gap.summary)).toBeVisible();
+
+      api.getPatrolRounds.mockResolvedValue({
+        ...checked,
+        checks: [{ ...backup, ok: 4, unknown: 0 }],
+      });
+      await patrolRoundsStore.refresh();
+      expect(screen.queryByText(gap.summary)).toBeNull();
+      expect(cells('backup')).toContain('All fine');
+      if (summary) expect(answer()).toBeNull();
+      else expect(answer()).toBeVisible();
+    },
+  );
+
+  it.each([undefined, '2026-12-23T10:00:00Z'])(
+    'does not reassure before checking anything (completed at %s)',
+    async (completed_at) => {
+      await show(
+        PatrolRoundsPanel,
+        round({ completed_at, total: 0, attention: 0, checks: [], resources: [] }),
+      );
+      expect(screen.queryByText('Everything Patrol checked is in order.')).toBeNull();
+      expect(screen.queryByTestId('patrol-rounds')).toBeNull();
+    },
+  );
+
+  it('keeps the way back to an accepted problem when it is the only item', async () => {
+    const accepted = round().resources.filter((resource) => resource.resource_id === 'old');
+    await show(PatrolRoundsPanel, round({ attention: 0, checks: [], resources: accepted }));
+    expect(screen.queryByText('Everything Patrol checked is in order.')).toBeNull();
+    fireEvent.click(screen.getByText('1 you said is fine'));
+    expect(screen.getByRole('button', { name: /^Ask me again: Old box/ })).toBeVisible();
   });
 
   it('does not call things in order while updates wait or cannot be seen', async () => {
@@ -268,8 +336,17 @@ describe('what needs you', () => {
       }),
     );
     expect(screen.queryByText('Everything Patrol checked is in order.')).toBeNull();
+    expect(screen.queryByText('Nothing needs you right now.')).toBeNull();
     expect(screen.getByText(/Security updates are waiting on Pi-hole\./)).toBeInTheDocument();
     expect(screen.getByText(/can't see security updates on 1 of 3 systems\./)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Let Patrol install them' })).toHaveAttribute(
+      'href',
+      '/patrol/protection?keep-updated=security_updates',
+    );
+    expect(screen.getByRole('link', { name: 'See what each one needs' })).toHaveAttribute(
+      'href',
+      '/patrol/protection#update-gaps',
+    );
   });
 
   it('does not offer to install what a stuck schedule already covers', async () => {
@@ -568,6 +645,32 @@ describe('what Patrol checks', () => {
     expect(within(checkRow('running')).queryByRole('button')).toBeNull();
   });
 
+  it('keeps a spoken result for a compact checkmark and spells out every exception', async () => {
+    const running = { id: 'running', ok: 4, notes: 0, attention: 0, unknown: 0 };
+    const update = async (counts: Partial<typeof running>) => {
+      api.getPatrolRounds.mockResolvedValue(round({ checks: [{ ...running, ...counts }] }));
+      await patrolRoundsStore.refresh();
+    };
+    await show(PatrolChecksPanel, round({ checks: [{ ...running }] }));
+    const result = within(checkRow('running')).getByRole('cell', { name: 'All fine' });
+    expect(within(result).getByText('All fine')).toHaveClass('sr-only');
+    expect(result.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
+
+    // Both a note and a small gap can still have a green status dot.
+    await update({ ok: 3, notes: 1 });
+    expect(result).toHaveAccessibleName('1 to know');
+    expect(result.querySelector('svg')).toBeNull();
+    await update({ ok: 3, unknown: 1 });
+    expect(result).toHaveAccessibleName('1 not checked');
+    expect(result.querySelector('svg')).toBeNull();
+    await update({ ok: 2, attention: 1, unknown: 1 });
+    expect(result).toHaveTextContent('1 needs you1 not checked');
+    expect(result.querySelector('svg')).toBeNull();
+    await update({});
+    expect(result).toHaveAccessibleName('All fine');
+    expect(result.querySelector('svg')).toBeInTheDocument();
+  });
+
   it('leads with what it cannot see where that is most of it', async () => {
     const blind = { id: 'security_updates', ok: 3, notes: 1, attention: 0, unknown: 60 };
     await show(PatrolChecksPanel, round({ checks: [blind] }));
@@ -836,6 +939,49 @@ describe('the Patrol page header', () => {
     aiAvailabilityStore.clear();
   });
 
+  it('distinguishes unavailable checks from an empty round for a viewer', async () => {
+    access.canManage = false;
+    api.getPatrolRounds.mockRejectedValue({ status: 503 });
+    render(() => (
+      <Router>
+        <Route path="*" component={PatrolPageHeader} />
+      </Router>
+    ));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Pulse could not load the latest Patrol checks.',
+      ),
+    );
+    expect(screen.queryByText(/last known|nothing to look after|Patrol checked/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Look now' })).toBeNull();
+    api.getPatrolRounds.mockResolvedValue(
+      round({ total: 0, attention: 0, resources: [], checks: [] }),
+    );
+    await patrolRoundsStore.refresh();
+    expect(screen.getByRole('status')).toHaveTextContent('Patrol has nothing to look after yet.');
+    expect(screen.queryByText(/could not load/)).toBeNull();
+  });
+
+  it('marks the last known checks until a refresh succeeds without closing their evidence', async () => {
+    await show(() => (
+      <>
+        <PatrolPageHeader />
+        <PatrolChecksPanel />
+      </>
+    ));
+    const button = screen.getByRole('button', { name: 'Security updates' });
+    fireEvent.click(button);
+    api.getPatrolRounds.mockRejectedValueOnce({ status: 503 });
+    await patrolRoundsStore.refresh();
+    expect(screen.getByText(/Showing the last known/)).toBeVisible();
+    expect(screen.getByTestId('patrol-status')).toHaveTextContent('Last look');
+    expect(screen.getByText('Update checks are off.')).toBeVisible();
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+    await patrolRoundsStore.refresh();
+    expect(screen.queryByText(/Showing the last known/)).toBeNull();
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+  });
+
   it.each([
     { ai: false, preview: true, shown: true, tagged: true },
     { ai: true, preview: true, shown: true, tagged: false },
@@ -918,6 +1064,41 @@ describe('one machine', () => {
 });
 
 describe('what Patrol did', () => {
+  it('names an unsuccessful attempt without calling it done', async () => {
+    const at = new Date(Date.now() - 60_000).toISOString();
+    api.getPatrolLog.mockResolvedValue([
+      { at, kind: 'failed', name: 'Plex', summary: 'Could not install updates.' },
+    ]);
+    await show(PatrolHandledPanel);
+    const card = within(await screen.findByTestId('patrol-handled'));
+    expect(card.getByRole('heading')).toHaveTextContent('Update attempts in the last 7 days');
+    expect(card.getByText('Update failed')).toBeVisible();
+    expect(card.getByText('Plex')).toBeVisible();
+    expect(card.getByRole('time')).toHaveAttribute('datetime', at);
+    expect(card.queryByRole('alert')).toBeNull();
+  });
+
+  it('counts failures beyond the four newest attempts and links to the full activity log', async () => {
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const names = ['Plex', 'Pi-hole', 'NAS', 'Proxy'];
+    api.getPatrolLog.mockResolvedValue([
+      { at, kind: 'skipped', name: 'Off' },
+      ...names.map((name) => ({ at, kind: 'updated', name })),
+      { at, kind: 'failed', name: 'Backup' },
+      { at: new Date(Date.now() - 7 * 86_400_000).toISOString(), kind: 'failed', name: 'Old' },
+    ]);
+    await show(PatrolHandledPanel);
+    const card = within(await screen.findByTestId('patrol-handled'));
+    expect(card.getByRole('heading')).toHaveTextContent('7-day update log · 5 attempts, 1 failed');
+    expect(card.getAllByRole('listitem').map((item) => item.textContent)).toEqual(
+      names.map((name) => expect.stringContaining(name)),
+    );
+    expect(card.getByRole('link', { name: 'See all activity' })).toHaveAttribute(
+      'href',
+      '/patrol/activity',
+    );
+  });
+
   it('lists what it handled this week, and not what it only noticed', async () => {
     const at = new Date(Date.now() - 3_600_000).toISOString();
     api.getPatrolLog.mockResolvedValue([
@@ -953,7 +1134,7 @@ describe('more Patrol can do', () => {
     await show(more(true, 1));
     const panel = within(screen.getByTestId('patrol-more'));
     expect(panel.getAllByRole('listitem')).toHaveLength(3);
-    expect(panel.getByRole('link', { name: 'Choose what' })).toHaveAttribute(
+    expect(panel.getByRole('link', { name: 'Schedule updates' })).toHaveAttribute(
       'href',
       '/patrol/protection',
     );
@@ -961,6 +1142,28 @@ describe('more Patrol can do', () => {
     expect(screen.queryByText(/recent backup/)).toBeNull();
     fireEvent.click(panel.getByRole('button', { name: 'Help: Install updates for you' }));
     expect(await screen.findByText(/recent backup/)).toBeInTheDocument();
+  });
+
+  it('makes AI visibly optional and keeps the connection choices in help', async () => {
+    await show(more(true));
+    const panel = within(screen.getByTestId('patrol-more'));
+    expect(panel.getByText('AI explanations (optional)')).toBeVisible();
+    expect(panel.getByRole('button', { name: 'Connect AI' })).toBeVisible();
+    expect(screen.queryByText(/ChatGPT/)).toBeNull();
+    fireEvent.click(panel.getByRole('button', { name: 'Help: AI explanations (optional)' }));
+    const help = await screen.findByRole('dialog', { name: 'AI explanations (optional)' });
+    expect(help).toHaveTextContent(
+      /API key.*model on your own hardware.*ChatGPT plan if available/,
+    );
+  });
+
+  it('keeps updates and alert review available without a connection offer', async () => {
+    await show(more(false, 2));
+    const panel = within(screen.getByTestId('patrol-more'));
+    expect(panel.queryByRole('button', { name: 'Connect AI' })).toBeNull();
+    expect(panel.getByRole('link', { name: 'Schedule updates' })).toBeVisible();
+    expect(panel.getByText('Look into 2 active alerts')).toBeVisible();
+    expect(panel.getByRole('button', { name: 'Review alerts with Patrol' })).toBeVisible();
   });
 
   it('offers nothing to someone who may not hand Patrol anything', async () => {
@@ -971,6 +1174,72 @@ describe('more Patrol can do', () => {
 });
 
 describe('a log that could not be read', () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const refreshLog = async () => {
+    api.getPatrolRounds.mockResolvedValue(round({ completed_at: '2026-12-23T10:05:00Z' }));
+    await patrolRoundsStore.refresh();
+  };
+
+  it.each([401, 402, 403, 404])(
+    'withdraws earlier entries when the log returns %i',
+    async (status) => {
+      api.getPatrolLog.mockResolvedValue([{ at, kind: 'updated', name: 'Plex' }]);
+      await show(PatrolHandledPanel);
+      expect(await screen.findByText('Plex')).toBeVisible();
+      api.getPatrolLog.mockRejectedValueOnce({ status });
+      await refreshLog();
+      await waitFor(() => expect(screen.queryByTestId('patrol-handled')).toBeNull());
+      expect(screen.queryByRole('alert')).toBeNull();
+    },
+  );
+
+  it('keeps the expanded Updates filter through a failed refresh and retry', async () => {
+    const entries = [
+      { at, kind: 'problem', name: 'Printer' },
+      ...Array.from({ length: 12 }, (_, i) => ({ at, kind: 'updated', name: `Node ${i}` })),
+    ];
+    api.getPatrolLog.mockResolvedValue([...entries, { at, kind: 'failed', name: 'Plex' }]);
+    await show(PatrolLogPanel);
+    const log = within(await screen.findByTestId('patrol-log'));
+    fireEvent.click(log.getByRole('button', { name: 'Updates' }));
+    fireEvent.click(log.getByRole('button', { name: 'Show all 13' }));
+    expect(log.getByText('Update failed')).toBeVisible();
+    api.getPatrolLog.mockRejectedValueOnce({ status: 503 });
+    await refreshLog();
+    expect(await log.findByRole('alert')).toHaveTextContent('Showing the last known entries.');
+    expect(log.getByText('Update failed')).toBeVisible();
+    api.getPatrolLog.mockResolvedValue([...entries, { at, kind: 'skipped', name: 'Plex' }]);
+    fireEvent.click(log.getByRole('button', { name: 'Try again' }));
+    expect(await log.findByText('Update skipped')).toBeVisible();
+    expect(log.queryByRole('alert')).toBeNull();
+    expect(log.getByRole('button', { name: 'Updates' })).toHaveAttribute('aria-pressed', 'true');
+    expect(log.queryByText('Printer')).toBeNull();
+  });
+
+  it('ignores a late success that would replace a more recent failure', async () => {
+    let finish!: (entries: unknown[]) => void;
+    api.getPatrolLog.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    await show(PatrolLogPanel);
+    api.getPatrolLog.mockResolvedValue([{ at, kind: 'failed', name: 'Plex' }]);
+    await refreshLog();
+    expect(await screen.findByText('Update failed')).toBeVisible();
+    finish([{ at, kind: 'updated', name: 'Plex' }]);
+    await Promise.resolve();
+    expect(screen.getByText('Update failed')).toBeVisible();
+  });
+
+  it('ignores a late read error after a newer log arrives', async () => {
+    let fail!: (cause: unknown) => void;
+    api.getPatrolLog.mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)));
+    await show(PatrolLogPanel);
+    api.getPatrolLog.mockResolvedValue([{ at, kind: 'updated', name: 'Plex' }]);
+    await refreshLog();
+    expect(await screen.findByText('Updated')).toBeVisible();
+    fail({ status: 503 });
+    await Promise.resolve();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('is not called nothing, and can be read again', async () => {
     api.getPatrolLog.mockRejectedValueOnce(Object.assign(new Error('boom'), { status: 500 }));
     await show(PatrolHandledPanel);
@@ -1051,6 +1320,21 @@ describe('the updates in the log', () => {
     await show(PatrolLogPanel);
     await screen.findByTestId('patrol-log');
     expect(screen.queryByRole('button', { name: 'Updates' })).toBeNull();
+  });
+
+  it('shows the remaining activity when a refresh removes the Updates filter', async () => {
+    api.getPatrolLog.mockResolvedValue([entry('skipped', 'Pi-hole'), entry('problem', 'Plex')]);
+    await show(PatrolLogPanel);
+    const log = within(await screen.findByTestId('patrol-log'));
+    fireEvent.click(log.getByRole('button', { name: 'Updates' }));
+    expect(log.getByText('Update skipped')).toBeVisible();
+    expect(log.queryByText('Plex')).toBeNull();
+    api.getPatrolLog.mockResolvedValue([entry('cleared', 'Plex')]);
+    api.getPatrolRounds.mockResolvedValue(round({ completed_at: '2026-12-23T10:05:00Z' }));
+    await patrolRoundsStore.refresh();
+    await waitFor(() => expect(log.queryByRole('button', { name: 'Updates' })).toBeNull());
+    expect(log.getByText('Fine again')).toBeVisible();
+    expect(log.getByText('Plex')).toBeVisible();
   });
 });
 

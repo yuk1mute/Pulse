@@ -57,6 +57,109 @@ const log: NotificationDeliveryLog = {
 describe('AlertDeliveryLogCard', () => {
   afterEach(() => cleanup());
 
+  it('keeps partial mail with failures and shows the address check once', () => {
+    const sent = log.entries[1];
+    const partial = {
+      ...sent,
+      failureClass: 'rejected' as const,
+      errorMessage: 'The mail server refused some recipients.',
+    };
+    const jump = vi.fn();
+    render(() => (
+      <AlertDeliveryLogCard
+        log={{
+          ...log,
+          entries: [
+            { ...partial, type: 'email_resolved', notificationId: 'recovery' },
+            { ...partial, notificationId: 'alert' },
+            sent,
+          ],
+        }}
+        unavailable={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+        webhooks={webhooks}
+        destinationsAvailable
+        emailEnabled
+        onJumpToDestination={jump}
+      />
+    ));
+    expect(screen.getAllByText('Sent to some')).toHaveLength(2);
+    const step = 'Send a test email to check for refused addresses.';
+    const advice = screen.getAllByText(step);
+    expect(advice[0]).toBeVisible();
+    expect(advice[1]).not.toBeVisible();
+    expect(screen.queryByText(/size limit/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Failures & retries (2)' }));
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+    expect(screen.getByText('Resolved')).toBeVisible();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Open settings for Email' })[0]);
+    expect(jump).toHaveBeenCalledWith({ type: 'email', sectionId: 'email-notifications' });
+    fireEvent.click(screen.getByRole('button', { name: 'Sent (1)' }));
+    expect(screen.getAllByRole('listitem')).toHaveLength(1);
+    expect(screen.queryByText('Sent to some')).toBeNull();
+  });
+
+  it('keeps a successful recovery between partial sends without repeating the address check', () => {
+    const sent = log.entries[1];
+    const partial = {
+      ...sent,
+      failureClass: 'rejected' as const,
+      errorMessage: 'The mail server refused some recipients.',
+    };
+    render(() => (
+      <AlertDeliveryLogCard
+        log={{
+          ...log,
+          entries: [
+            { ...partial, notificationId: 'recent' },
+            { ...sent, notificationId: 'recovery', type: 'email_resolved' },
+            { ...partial, notificationId: 'earlier' },
+          ],
+        }}
+        unavailable={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+        webhooks={webhooks}
+      />
+    ));
+    expect(screen.getByText('Resolved')).toBeVisible();
+    const [first, second] = screen.getAllByText(
+      'Send a test email to check for refused addresses.',
+    );
+    expect(first).toBeVisible();
+    expect(second).not.toBeVisible();
+    fireEvent.click(second.closest('details')!.querySelector('summary')!);
+    expect(second).toBeVisible();
+  });
+
+  it('keeps the retry count when the only recorded response was successful', () => {
+    const sent = log.entries[1];
+    render(() => (
+      <AlertDeliveryLogCard
+        log={{
+          ...log,
+          entries: [
+            { ...sent, attempts: 2 },
+            { ...sent, notificationId: 'first', attempts: 1 },
+          ],
+        }}
+        unavailable={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+        webhooks={webhooks}
+      />
+    ));
+
+    const rows = screen.getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent('Sent');
+    expect(rows[0]).toHaveTextContent('2 attempts');
+    expect(rows[1]).toHaveTextContent('Sent');
+    expect(rows[1]).not.toHaveTextContent(/attempt/);
+    expect(screen.queryByText('Technical details')).toBeNull();
+  });
+
   it('names the machine and reading, and says when a message was an all-clear', () => {
     const base = log.entries[1];
     render(() => (
@@ -103,7 +206,7 @@ describe('AlertDeliveryLogCard', () => {
     expect(screen.getByText('Failed, retries stopped')).toBeInTheDocument();
     expect(screen.getByText('Sent')).toBeInTheDocument();
     expect(screen.getByText(/Sent doesn’t guarantee arrival/)).toBeVisible();
-    expect(screen.getByText('vm-offline-101 +1 more')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'vm-offline-101 +1 more' })).toBeInTheDocument();
     expect(screen.getByText(/Authentication failure/)).toBeInTheDocument();
     expect(screen.getByText(/HTTP 401 Unauthorized/)).toBeInTheDocument();
   });
@@ -122,6 +225,8 @@ describe('AlertDeliveryLogCard', () => {
     const activity = screen.getByRole('list');
     expect(activity).toHaveAccessibleName('Recent delivery activity');
     expect(activity).toHaveAttribute('tabindex', '0');
+    // Keep the focus rings inside the scrolling area without indenting the rows.
+    expect(activity).toHaveClass('overflow-y-auto', 'px-1', '-mx-1', 'scroll-py-1');
     activity.focus();
     expect(activity).toHaveFocus();
   });
@@ -178,7 +283,7 @@ describe('AlertDeliveryLogCard', () => {
     expect(screen.getByText(error).closest('details')).not.toHaveAttribute('open');
     setSentLater(true);
     expect(screen.getByText('Sent later')).toBeVisible();
-    expect(screen.getByText('Earlier attempt unconfirmed')).toBeVisible();
+    expect(screen.getByText('Possible duplicate')).toBeVisible();
     expect(screen.queryByText('Delivery unconfirmed')).toBeNull();
     expect(screen.queryByTestId('delivery-log-next-step')).toBeNull();
     fireEvent.click(screen.getByText('Technical details'));
@@ -390,9 +495,9 @@ describe('AlertDeliveryLogCard', () => {
     expect(screen.getByText(/Tests aren’t listed/)).toBeVisible();
     const about = screen.getByTestId('delivery-log-about');
     expect(about).not.toHaveAttribute('open');
-    expect(screen.getByText(/Test messages bypass the queue/)).not.toBeVisible();
+    expect(screen.getByText(/A retry after a lost reply can send a second copy/)).not.toBeVisible();
     fireEvent.click(screen.getByText(/Tests aren’t listed/));
-    expect(screen.getByText(/Test messages bypass the queue/)).toBeVisible();
+    expect(screen.getByText(/A retry after a lost reply can send a second copy/)).toBeVisible();
   });
 
   it.each([
@@ -982,8 +1087,9 @@ describe('AlertDeliveryLogCard', () => {
 
     fireEvent.click(batchToggle);
     expect(batchToggle).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByText('vm-offline-101')).toBeInTheDocument();
-    expect(screen.getByText('vm-offline-102')).toBeInTheDocument();
+    const members = document.getElementById(batchToggle.getAttribute('aria-controls') ?? '');
+    expect(members).toHaveTextContent('vm-offline-101');
+    expect(members).toHaveTextContent('vm-offline-102');
   });
 
   it('filters mixed delivery activity by outcome and recovers inline when a refresh empties the filter', () => {
@@ -1268,7 +1374,7 @@ describe('AlertDeliveryLogCard', () => {
     expect(screen.queryByText(/Check the login/)).toBeNull();
   });
 
-  it('shows advice once per run and promotes the first matching row when filtered', () => {
+  it('shows each instruction once and promotes the first matching row when filtered', () => {
     const failed = log.entries[0];
     const email = {
       ...failed,
@@ -1302,7 +1408,7 @@ describe('AlertDeliveryLogCard', () => {
     expect(steps()).toHaveLength(3);
     expect(steps()[0]).toBeVisible();
     expect(steps()[1]).not.toBeVisible();
-    expect(steps()[2]).toBeVisible();
+    expect(steps()[2]).not.toBeVisible();
     const summary = steps()[1].closest('details')!.querySelector('summary')!;
     fireEvent.click(summary);
     expect(steps()[1]).toBeVisible();
@@ -1315,8 +1421,116 @@ describe('AlertDeliveryLogCard', () => {
     )!.value;
     fireEvent.change(destination, { target: { value: emailValue } });
     expect(steps()[0]).toBeVisible();
+    expect(steps()[1]).not.toBeVisible();
     expect(steps()[0]).toHaveTextContent('Check the login');
     expect(steps()[0].closest('li')).toHaveTextContent('Email');
+  });
+
+  it('shows the recorded connection problem while keeping the filter and past attempts', () => {
+    const base = {
+      ...log.entries[0],
+      failureClass: 'connectivity' as const,
+      errorMessage: 'unrelated text',
+    };
+    render(() => (
+      <AlertDeliveryLogCard
+        log={{
+          ...log,
+          entries: [
+            { ...base, notificationId: 'one', connectionIssue: 'dns' },
+            { ...base, notificationId: 'two', connectionIssue: 'refused' },
+            { ...base, notificationId: 'three', connectionIssue: 'timeout' },
+            { ...base, notificationId: 'four', connectionIssue: 'interrupted' },
+            { ...base, notificationId: 'five', connectionIssue: 'interrupted', followUp: 'sent' },
+          ],
+        }}
+        unavailable={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+        webhooks={webhooks}
+        selectedFailureClass="connectivity"
+      />
+    ));
+    expect(screen.getByText('Name lookup failed')).toBeVisible();
+    expect(screen.getByText(/Check the hostname and DNS/)).toBeVisible();
+    expect(screen.getByText('Connection refused')).toBeVisible();
+    expect(screen.getByText(/running on the configured port/)).toBeVisible();
+    expect(screen.getByText('Timed out')).toBeVisible();
+    expect(screen.getByText(/how quickly the service responds/)).toBeVisible();
+    expect(screen.getByText('No complete reply')).toBeVisible();
+    const earlier = screen.getByText('Possible duplicate');
+    expect(earlier).toBeVisible();
+    expect(earlier.closest('li')).toHaveTextContent('Sent later');
+    expect(earlier.closest('li')).not.toHaveTextContent('Check for the message');
+    expect(screen.getByText('Check for the message before retrying.')).toBeVisible();
+    expect(screen.getByText('Sent later')).toBeVisible();
+    expect(screen.queryByText(/DNS, a firewall/)).toBeNull();
+    expect(screen.queryByText(/Check the address and port/)).toBeNull();
+  });
+
+  it('names the rehearsal once and keeps ordinary resource names and types', () => {
+    const attempts = [
+      {
+        id: 'delivery-rehearsal:sample',
+        type: 'notification-rehearsal',
+        resourceName: '[Delivery rehearsal] Sample alert',
+      },
+      { id: 'cpu', type: 'cpu', resourceName: 'Sample alert' },
+    ].map((alert) => ({
+      ...log.entries[1],
+      notificationId: alert.id,
+      alertIds: [alert.id],
+      alerts: [alert],
+    }));
+    render(() => (
+      <AlertDeliveryLogCard
+        log={{ ...log, entries: attempts }}
+        unavailable={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+        webhooks={webhooks}
+      />
+    ));
+    expect(screen.getByText('Delivery rehearsal')).toBeVisible();
+    expect(screen.queryByText(/Notification Rehearsal/)).toBeNull();
+    expect(screen.getByText('Sample alert (CPU)')).toBeVisible();
+  });
+
+  it('distinguishes the rejected parts of an email without repeating instructions', () => {
+    const base = {
+      ...log.entries[0],
+      type: 'email',
+      destinationId: 'email:outgoing',
+      failureClass: 'rejected' as const,
+      errorMessage: '550 Unrelated rejection text',
+    };
+    render(() => (
+      <AlertDeliveryLogCard
+        log={{
+          ...log,
+          entries: [
+            { ...base, notificationId: 'one', emailRefusal: 'sender' },
+            { ...base, notificationId: 'two', emailRefusal: 'sender' },
+            { ...base, notificationId: 'three', emailRefusal: 'recipient' },
+            { ...base, notificationId: 'four', type: 'email_resolved', emailRefusal: 'message' },
+          ],
+        }}
+        unavailable={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+        webhooks={webhooks}
+        selectedFailureClass="rejected"
+      />
+    ));
+    expect(screen.getAllByText('Sender refused')).toHaveLength(2);
+    const instructions = screen.getAllByText(/Use a From address/);
+    expect(instructions[0]).toBeVisible();
+    expect(instructions[1]).not.toBeVisible();
+    expect(screen.getByText('Recipient refused')).toBeVisible();
+    expect(screen.getByText(/Check the recipient addresses/)).toBeVisible();
+    expect(screen.getByText('Message refused')).toBeVisible();
+    expect(screen.getByText(/size limit and content rules/)).toBeVisible();
+    expect(screen.queryByText(/Check the sender, recipients/)).toBeNull();
   });
 
   it('keeps different instructions visible for adjacent failures of the same class', () => {
@@ -1331,7 +1545,7 @@ describe('AlertDeliveryLogCard', () => {
         webhooks={webhooks}
       />
     ));
-    expect(screen.getByText(/Check the recipient address/)).toBeVisible();
+    expect(screen.getByText(/Check the sender, recipients/)).toBeVisible();
     expect(screen.getByText(/Check the destination URL/)).toBeVisible();
   });
 

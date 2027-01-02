@@ -252,9 +252,10 @@ The shared hosted suspension/soft-deletion handlers in
 before changing saved organization lifecycle. Omitted or whitespace-only bodies
 keep default options, but competing known controls, non-object roots, trailing
 data, over-limit input and failed reads cannot become a lifecycle decision.
-Only the decoder's exact empty-input EOF sentinel permits defaults. Existing
-route authority, method/hosted/default-org gates and parameterless unsuspend
-operation do not change. Successful lifecycle replies omit pending invitations
+Only the decoder's exact empty-input EOF sentinel permits defaults. Suspension
+and its removal need the platform admin, not the organization's owner or an API
+token. Method/hosted/default-org gates and the parameterless unsuspend operation do
+not change, and a suspended organization's agents keep their enrollment. Successful lifecycle replies omit pending invitations
 without changing the save, lifecycle result or agent enrollment. The registered
 `internal/api/org_lifecycle_handlers_test.go` proves rejection against real
 selected/peer saved metadata and native HTTP, plus valid/default operations
@@ -1629,6 +1630,21 @@ machine identity, reporting and linked Pulse-agent readings are unchanged.
 `TestGuestAgentEvidenceIsInternalSnapshotEvidence` checks snapshot isolation
 and omission from both model and frontend JSON.
 
+
+### Guest agent readings choice unchanged for Pulse agents (29 December 2026)
+
+`disableGuestAgentReads` on PVE connections
+(`internal/api/configapi/config_handlers.go`,
+`internal/api/configapi/config_node_handlers.go`, `Pulse#2439`) stops requests to the
+QEMU guest agent inside VMs. It does not alter Pulse agent enrollment, identity,
+credentials, reports or command lifecycles. The guided setup command does not
+accept this field. Verified by `TestDisabledGuestAgentReadsSendNothingToTheGuest`
+including linked agent disks.
+
+The PVE editor keeps the QEMU agent opt-out out of both guided setup
+modes. Manual connection saves carry the preference without changing
+the Pulse Agent install command or its coverage. Verified by
+`useNodeModalState.guidedSetup.test.ts` and `nodeModalPresentation.test.ts`.
 
 ### QGA disk provenance stays outside the agent report contract
 
@@ -3561,6 +3577,8 @@ update, or rollback transport. The server updater's own downgrade guard and
 self-update plumbing: they roll the Pulse server binary and its local
 backups, never agent binaries, and agent lifecycle surfaces must not key
 enrollment, update liveness, or fleet-control semantics off them.
+The reason `GET /api/updates/check` gives for a failed check is about the Pulse
+server's own release lookup. It is not an agent update or connection state.
 The authenticated `GET /api/updates/release-notes` projection follows the same
 server-only boundary: it reads the exact published notes for the running Pulse
 server release and must not be used as agent version, enrollment, update
@@ -4671,6 +4689,13 @@ lifecycle conditions, but compact empty-state spacing, icon treatment, and text
 hierarchy must compose frontend-primitives' `EmptyState` `variant="panel"`
 instead of lifecycle-local centered icon/text shells.
 
+Agent profile inheritance cannot be broken by a write in
+`internal/api/config_profiles.go`: a parent must exist, a chain may not loop, and
+a profile that others inherit from cannot be deleted, because the agents on its
+children would silently lose the inherited settings. An interval under one second
+is refused, so a mistyped unit cannot make a fleet report many times a second.
+How agents fetch, merge and apply their profile is unchanged.
+
 32. `scripts/run-secure-runtime-rootful-qualification.sh` shared with `deployment-installability`: the rootful runtime qualification wrapper is both an agent lifecycle typed-helper provider-boundary proof entry point and a deployment installability proof harness.
 
 33. `scripts/run-secure-runtime-rootless-qualification.sh` shared with `deployment-installability`: the rootless runtime qualification wrapper is both an agent lifecycle provider-boundary proof entry point and a deployment installability proof harness.
@@ -4725,6 +4750,10 @@ DER pinning; reject redirects and ambient proxies; and permit plaintext only
 for literal loopback hosts. Any new bearer-bearing collector transition must
 extend this client and its installer negative tests instead of adding a curl
 or generic insecure-transport path.
+The installer recognises an installed agent's support for a command by finding
+its name in the executable without running it. Dispatch therefore keeps every
+command name in the `collectorLifecycleCommands` runtime table; a name used only
+in comparisons may be inlined by the compiler and become undetectable.
 
 The authenticated runtime-display projection under shared `internal/api/` may
 carry the effective global `disableDockerUpdateActions` boolean so non-admin
@@ -5850,6 +5879,10 @@ and not lifecycle surface. No agent lifecycle surface consumes the
 MUST NOT treat that pagination meta as an agent enrollment, admission, or
 report-ingestion contract.
 
+Connection handlers under `internal/api/configapi/` resolve an organization's
+configuration before they take `config.Mu`, which agent report checks also need.
+Registration, token scopes and agent commands are unchanged.
+
 The node connection test handlers under `internal/api/configapi/` record a
 content-free outcome tally for telemetry. This adds no agent lifecycle surface:
 it does not touch agent registration, capability negotiation, command dispatch,
@@ -5901,6 +5934,10 @@ unchanged.
 `monitoring:read` for API tokens (15 December 2026); browser sessions are
 unchanged. The route reads scheduler state only, so neither agent
 operations nor storage and backup recovery change.
+
+Role writes in `internal/api/access_control_handlers.go` now refuse an ID that is
+in use and say why a change was rejected. They touch no agent registration,
+token, install or profile route.
 
 ## Forbidden Paths
 
@@ -13254,6 +13291,16 @@ which path applies. Repair commands for a saved connection carry no choices.
 
 Adding `failureClass` to `400` error responses on `POST /api/notifications/test` and `POST /api/notifications/webhooks/test` (`internal/api/alerting/notifications.go`) affects only alert destination test diagnostics and does not alter agent enrollment, identity, credentials, reporting payloads, or command lifecycles.
 
+A `connectivity` failure may also carry `connectionIssue` from the server's attempt to reach the destination. Even when a monitored agent shares that address, this result says nothing about its reporting connection. `TestWriteTestNotificationError` and `TestTestWebhookReturnsAuthoritativeFailureClass` verify the distinction between transport evidence and receiver text.
+
+`some_recipients_refused` on an email test means that the mail server accepted the message for other recipients. This code belongs to destination testing only. The refused addresses are available in the direct response, never as evidence of agent identity or reporting state.
+
+The optional `emailRefusal` describes an SMTP reply to Pulse on the server. It carries no agent configuration or agent health information. See `TestWriteTestNotificationError`.
+
+Webhook history lists sends from the Pulse server. An entry says nothing about an agent. See `TestWebhookHistoryRecordsQueuedAttempts`.
+
+For an email attempt, a refused address and a subsequent connection failure may be recorded together. Both refer to the mail server. See `TestEmailRefusalDisconnectKeepsRemainingRecipientsAcrossRestart`.
+
 ### Backup inventory collection metadata unchanged for agents (20 December 2026)
 
 Adding optional read-only `meta.collection` (`pollingEnabled`, `disabledConnections`) to `GET /api/backups/pve` (`internal/api/pve_backups.go`) and `GET /api/backups/pbs` (`internal/api/pbs_backups.go`) projects only Proxmox VE and PBS backup polling settings and does not alter agent enrollment, identity, credentials, reporting payloads, or command lifecycles.
@@ -13895,6 +13942,14 @@ The Patrol action broker asks for approval before it acts on the container Pulse
 The commands an agent accepts and how it runs them are unchanged.
 Proof: `internal/api/patrol_action_broker_test.go`.
 
+### Suspension ends open streams (27 December 2026)
+
+`orgOpenRevalidator` in `internal/api/org_access_policy.go` ends live reads (WebSocket,
+event streams and live container logs) of an organization that becomes suspended or
+pending deletion, for signed-in users and API tokens, within the usual recheck interval.
+New requests were already refused. The default organization and finished responses are
+unchanged. Proof: `TestSuspendingAnOrganizationEndsItsStreams` in `org_access_policy_test.go`.
+
 ### Registration for an organization follows its address limits (27 December 2026)
 
 - `/api/auto-register` contacts new addresses for an organization under that
@@ -13956,3 +14011,11 @@ event's own UTC timestamp via `cost.EstimateUsageUSDAt`, and `adaptPatrolTurnUsa
 Agent enrolment, reporting, heartbeat, update, and command dispatch contracts are unchanged.
 Proof: `TestHandleExportAICostHistoryPricesEventsAtEventTimestamp`,
 `TestAdaptPatrolTurnUsagesPreservesResponseModel`.
+
+### An agent on a machine in warning is still online (1 January 2027)
+
+`hostAgentLivenessFromReadStateView` in `internal/monitoring/monitor.go` reports an agent
+inside its reporting lease as `online` when only its machine is in warning, for a disk at
+risk or a Kubernetes node that isn't ready. A lapsed lease still reads `offline` and a saved
+enrolment `pending`. Enrolment, commands, updates and removal are unchanged.
+Proof: `TestNodeThatIsNotReadyKeepsItsAgentReadings`.

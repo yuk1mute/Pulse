@@ -198,10 +198,7 @@ func (nq *NotificationQueue) isolateRejectedGroupLocked(
 		return false, err
 	}
 
-	now := time.Now()
-	if nq.now != nil {
-		now = nq.now()
-	}
+	now := nq.currentTime()
 	cancelledLinks := transitionNotificationLinks(parentLinks, operationaltrust.NotificationCancelled, now)
 	cancelledLinksJSON, err := json.Marshal(cancelledLinks)
 	if err != nil {
@@ -245,10 +242,10 @@ func (nq *NotificationQueue) isolateRejectedGroupLocked(
 			INSERT INTO notification_queue
 				(id, type, method, status, alerts, operational_links, config, attempts,
 				 max_attempts, last_attempt, last_error, created_at, next_retry_at,
-				 completed_at, payload_bytes, receipt_epoch)
+				 completed_at, payload_bytes, receipt_epoch, email_recipients)
 			SELECT ?, type, ?, 'pending', ?, ?, config, 0,
 			       max_attempts, NULL, NULL, created_at, NULL,
-			       NULL, payload_bytes, receipt_epoch
+			       NULL, payload_bytes, receipt_epoch, email_recipients
 			FROM notification_queue WHERE id = ?
 		`, childIDs[i], baseType+"-isolated", string(alertsJSON), string(linksJSON), notif.ID); err != nil {
 			return false, fmt.Errorf("insert group isolation child row: %w", err)

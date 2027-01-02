@@ -775,8 +775,9 @@ Resolution copy cannot infer manual review from `needs_attention` or `cannot_fix
 The shared pricing table includes reviewed standard Gemini 3.8 Flash rates for
 the exact direct and OpenRouter routes. OpenRouter variants and aliases remain
 unpriced until independently reviewed. Rates carry the review date and are
-estimates, not reconciled provider charges. The introductory rates require a
-new review on 2027-01-01. `TestGemini38FlashReviewedRoutePricing` covers real
+estimates, not reconciled provider charges. The introductory rates ended
+on 2026-12-31, and both routes price at the standard rate from 2027-01-01 UTC.
+`TestGemini38FlashReviewedRoutePricing` covers real
 qualification token counts and request-route preservation, and
 `TestGemini38OpenRouterPricingDoesNotGuessVariantRates` preserves unknown variants.
 
@@ -3915,6 +3916,9 @@ resolve canonical/source IDs and unique aliases before collection, reject
     one. Threshold-alert conversion must not synthesize remediation
     recommendations; unknown alert types must return an empty impact rather
     than synthesizing generic copy.
+    A `replication-failed` alert becomes a backup finding titled
+    "Replication of <guest> keeps failing". Its impact says that what was
+    written since the last good sync can be lost.
     Investigation-record `Rollback` is sourced from the canonical
     `RemediationPlan` when one exists for the finding:
     `AggregatePlanRollbackSteps` in
@@ -6435,6 +6439,10 @@ The Patrol-backed correlation endpoint and resource-intelligence payload flow
 through the shared AI intelligence facade first, so the detector remains an
 implementation detail behind one canonical correlation access path instead of
 being routed directly by handlers. The Patrol seed carries no correlations.
+`Service` setters update Patrol while holding `Service.mu`, so the lock order is
+`Service.mu` before `PatrolService.mu`. `GetIntelligence` reads the service's
+timeline store before it takes Patrol's lock. Proof:
+`TestPatrolService_GetIntelligenceDoesNotDeadlockWithServiceSetters`.
 The browser does not read the global learned-correlation list:
 `frontend-modern/src/api/ai.ts` carries no client for
 `/api/ai/intelligence/correlations`, and neither the shared AI intelligence
@@ -6742,6 +6750,19 @@ acceleration is currently active. Runtime policy blocks, including the local
 development background-automation guard, must be represented as an explicit
 event-trigger block on the Patrol trigger status rather than by rewriting the
 operator's alert/anomaly trigger preferences to disabled.
+An anomaly-triggered run starts only once a high or critical reading has lasted:
+five minutes for CPU and one minute for memory and disk. One unbroken or
+returning anomaly is one episode, which ends after an hour of normal readings
+and wakes Patrol again only when it lasts at a worse severity
+(`TestBaselineAnomalyEpisode`,
+`TestCheckBaselineAnomalies_TriggersScopedPatrolOnceAndReTriggersAfterClear`).
+Baselines are learned under the metrics-history source ID. Every lookup in the
+baseline store also accepts the unified ID, so a finding, an Assistant question
+and the API reach the same baseline (`TestBaselineLookupsAcceptUnifiedIDs`,
+`TestIsActionable_AnomalyBypassByUnifiedID`).
+A waiting container image update starts no alert-triggered run when it fires,
+stays active or clears, unless the operator lists that alert type
+(`TestAlertBridgeWiring_WaitingImageUpdateRequestsNoRun`).
 That same runtime boundary also owns which Patrol work counts toward
 full-patrol cadence gates. Community-tier or other full-run limits must key
 off completed full sweeps only; recent scoped or verification activity may
@@ -8174,8 +8195,13 @@ finding to resolved. A failed proposal remains absent from the receipt.
 
 Every Patrol tool preflight, Watch, and Patrol investigation provider request,
 including bounded recovery and final-summary turns, carries a provider-neutral
-minimum context request of 16,384 tokens. Providers without a runtime context control ignore
-the hint; Ollama projects it to native `num_ctx`. The Patrol model-readiness
+minimum context request of 32,768 tokens. A full run's tool schemas take 10,000
+to 13,000 of them. Providers without a runtime context control ignore
+the hint; Ollama projects it to native `num_ctx`. On Ollama that request is
+also the limit for the seed budget and the pre-request overflow check, less the
+turn's output allowance, because Ollama drops the oldest tokens of a longer
+prompt without an error. Overflow compaction takes older tool results first and
+the latest turn's unread results only when that is not enough. The Patrol model-readiness
 probe imports this same core-owned value rather than maintaining a second
 qualification-only constant. A model must therefore be exercised and run with
 the same minimum context envelope: Pulse must never certify tool use with a
@@ -9291,8 +9317,10 @@ what to connect.
 - "Nothing has moved" compares the same downloads between reads. A new arrival in
   the queue is not progress.
 - The adapters only read. Signing in and out is the only write they send.
-- Answers are bounded: at most 8 reads at once, 8 MiB for health and queue answers,
-  1,000 queue items and 100,000 torrents. The torrent list is counted as it streams.
+- Answers are bounded: at most 8 reads at once, 8 MiB for a health answer, 1,000
+  queue items and 100,000 torrents. The torrent list is counted one at a time. A queue answer is decoded as it arrives and may
+  be 64 MiB, with at most 8 MiB for one item, because its length says nothing about
+  how much is downloading.
   Anything over a limit is a failed read, never "nothing is wrong".
 
 Proof: `internal/ai/patrol_apps_test.go`.
@@ -9435,6 +9463,7 @@ turned off separately.
   its mount or device, including a machine with just one disk. An unnamed disk
   never borrows another disk's mount.
 - A machine whose agent answers but that Kubernetes calls not ready needs attention.
+  `K8sData.NodeNotReady` decides, as it does for the machine's status.
 - Disk use is the higher of used over total and the usage reported for that filesystem,
   which leaves out space kept for root, so Patrol agrees with `df` and the alerts.
   A forecast needs growth that fits a line better than a single jump between two
@@ -9477,7 +9506,8 @@ access rules.
 
 `App.tsx` answers `/summary` and `/map` with one route, `EstateRoute`. A build without
 Summary draws the Map alone there, as before. Patrol, Assistant and Actions keep their
-routes, access rules and badges, and the map still shows what Patrol watches.
+routes, access rules and badges. The Map shows the Patrol badge and its legend
+entry only for visible findings. Routine checks remain in the tile inspector.
 
 ### Nothing waiting is not the same as up to date (23 December 2026)
 
@@ -9960,7 +9990,18 @@ Verified against `ai.google.dev` pricing, deprecations, and caching documentatio
 - `gemini-4-argon*` (deprecated 2026-12-15, auto-routed to `gemini-4-carbon`) prices at Carbon rates ($4.00/$20.00/$0.20).
 - `gemini-3.8-flash*`, `gemini-3.6-flash*`, and auto-routed `gemini-3.7-flash*`, `gemini-3.5-flash*` (since 2026-10-08 -> `3.6`), and `gemini-2.5-pro*` (since 2026-12-01 -> `3.8`) price at $0.75/$3.75/$0.075 through 2026-12-31 UTC and transition to $1.50/$7.50/$0.15 on 2027-01-01 UTC.
 - Gemini 4 models schedule the 1.25x cache-write rate on 2027-01-12 UTC for explicit `CacheCreationInputTokens`; `providers/gemini.go` does not fabricate cache writes from uncached misses because Gemini `usageMetadata` exposes only `cachedContentTokenCount` (reads).
-- `providers/gemini.go` propagates `modelVersion` on `Chat`, `ChatStream` `DoneEvent`, and stopped-reply `UsageEvent`; `cost.ResolveProviderAndModel` prefers `ResponseModel` for native `gemini` while preserving the requested billing route for gateway providers such as OpenRouter (`google/gemini-3.8-flash` keeps its reviewed catalog rate until OpenRouter updates its Models API).
+- `providers/gemini.go` propagates `modelVersion` on `Chat`, `ChatStream` `DoneEvent`, and stopped-reply `UsageEvent`; `cost.ResolveProviderAndModel` prefers `ResponseModel` for native `gemini` while preserving the requested billing route for gateway providers such as OpenRouter (`google/gemini-3.8-flash` follows the same 2027-01-01 change, confirmed on OpenRouter's model page that day).
 - Unknown Gemini models stay `known=false, usd=0`, distinct from free models (`known=true, usd=0`).
 - `/api/ai/cost/export` (JSON and CSV in `internal/api/ai_handlers.go`) prices each exported usage event at `e.Timestamp` via `cost.EstimateUsageUSDAt` so exports match `cost.Store.GetSummary` across tariff transitions, and `adaptPatrolTurnUsages` in `internal/api/chat_service_adapter.go` preserves `ResponseModel` across the chat-to-patrol fallback boundary.
 Proof: `internal/ai/cost/pricing_gemini_test.go`, `internal/ai/providers/cached_usage_test.go`, `internal/ai/patrol_cost_projection_test.go`, `internal/ai/chat/patrol_budget_accounting_test.go`, `TestHandleExportAICostHistoryPricesEventsAtEventTimestamp`, `TestAdaptPatrolTurnUsagesPreservesResponseModel`.
+
+### Connection tests on endpoints without a model list (1 January 2027 — #5578)
+
+`OpenAIClient.TestConnection` lists models first. When that answers 404, 405 or 501 and a model is
+configured, it sends one chat request of at most `connectionTestMaxTokens` to the same endpoint with the
+same key, and that reply decides the result. Other list failures, including 401, 403, 429 and 5xx, fail
+the test without a chat request, as does a missing model. The settings page runs this test on load and
+after a save, so such an endpoint can be billed for it, and the request is not in the AI usage ledger.
+Passing proves only that the model answers: Patrol capability still needs the readiness tool probes.
+Proof: `TestOpenAIClient_TestConnectionWithoutModelList`,
+`TestRunPatrolModelReadinessWithProvider_ProbesToolsWithoutAModelList`.

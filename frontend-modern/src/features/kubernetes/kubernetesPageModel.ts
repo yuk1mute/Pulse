@@ -253,10 +253,10 @@ export function mapKubernetesPodStatus(resource: Resource): StatusIndicator {
 }
 
 export function mapKubernetesNodeStatus(resource: Resource): StatusIndicator {
+  // Kubernetes' own verdict comes first. When the machine also runs a Pulse
+  // agent that still answers, its status is only a warning. Outranks a cordon.
   const ready = resource.kubernetes?.ready;
   if (ready === false) return { variant: 'danger', label: 'NotReady' };
-  // The API leaves ready=false out, so a NotReady node usually arrives as
-  // offline with no ready value. Being down outranks a cordon on the same node.
   const status = normalizeKubernetesToken(resource.status);
   if (status === 'offline' || status === 'stopped' || status === 'failed') {
     return { variant: 'danger', label: ready === true ? 'Offline' : 'NotReady' };
@@ -503,6 +503,10 @@ const buildKubernetesRollupIncidentRow = (resource: Resource): KubernetesInciden
   };
 };
 
+// A node that is not ready carries this from its first report, before it has an
+// alert and also while it is cordoned. "Nodes needing attention" lists it.
+const NODE_NOT_READY_INCIDENT_CODE = 'kubernetes_node_not_ready';
+
 // Walks resource.incidents[] for each row; when a resource carries only
 // rollup-level incident fields but no per-incident list, emits a single
 // synthesized row. Mirrors buildVmwareIncidentRows / buildTrueNASIncidentRows.
@@ -511,9 +515,10 @@ export function buildKubernetesIncidentRows(resources: Resource[]): KubernetesIn
   for (const resource of resources) {
     const incidents = (resource.incidents ?? []).filter(hasKubernetesIncidentSignal);
     if (incidents.length > 0) {
-      incidents.forEach((incident, index) =>
-        rows.push(buildKubernetesIncidentRow(resource, incident, index)),
-      );
+      incidents.forEach((incident, index) => {
+        if (incident.code === NODE_NOT_READY_INCIDENT_CODE) return;
+        rows.push(buildKubernetesIncidentRow(resource, incident, index));
+      });
       continue;
     }
     if (hasKubernetesIncidentRollup(resource)) {
@@ -764,6 +769,13 @@ export function matchesKubernetesConfigCategory(
 const effectiveKubernetesFilterStatus = (
   resource: Resource,
 ): Exclude<KubernetesResourceStatusFilter, 'all'> | 'unknown' => {
+  // A node is filtered by the status its row shows, not by its machine's.
+  if (resource.type === 'agent' || resource.type === 'k8s-node') {
+    const { variant } = mapKubernetesNodeStatus(resource);
+    if (variant === 'danger') return 'offline';
+    if (variant === 'warning') return 'degraded';
+    return variant === 'success' ? 'online' : 'unknown';
+  }
   const triad = mapResourceStatusToTriad(resource.status);
   if (triad === 'offline') return 'offline';
   if (hasStaleKubernetesReadings(resource) || hasImpairedKubernetesSource(resource)) {

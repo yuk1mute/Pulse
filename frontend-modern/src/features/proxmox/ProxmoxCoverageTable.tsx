@@ -3,7 +3,7 @@ import {
   Show,
   createEffect,
   createMemo,
-  lazy,
+  createResource,
   createSignal,
   on,
   type Accessor,
@@ -543,8 +543,10 @@ const buildCoverageDetailSections = (row: WorkloadCoverageRow): DetailSection[] 
     {
       label: 'Provider evidence',
       rows: compactDetailRows(
-        (row.protectionPosture?.providerStates ?? []).map((provider) =>
-          makeDetailRow(
+        (row.protectionPosture?.providerStates ?? []).map((provider) => {
+          const optionalVerification =
+            provider.provider === 'proxmox-pbs' && provider.verificationExpected === false;
+          return makeDetailRow(
             providerLabel(provider.provider),
             [
               `Scope ${provider.scope?.trim() || 'Unknown'}`,
@@ -552,7 +554,7 @@ const buildCoverageDetailSections = (row: WorkloadCoverageRow): DetailSection[] 
               `Reported outcome ${evidenceQualityLabel(provider.jobState)}`,
               `History ${evidenceQualityLabel(provider.historyCompleteness)}`,
               `Access ${evidenceQualityLabel(provider.permissions)}`,
-              ...(provider.verificationExpected === false ? ['Verification Optional'] : []),
+              ...(optionalVerification ? ['Verification Optional'] : []),
             ].join(' · '),
             {
               layout: 'stacked',
@@ -568,15 +570,15 @@ const buildCoverageDetailSections = (row: WorkloadCoverageRow): DetailSection[] 
                     <span>Reported outcome {evidenceQualityLabel(provider.jobState)}</span>
                     <span>History {evidenceQualityLabel(provider.historyCompleteness)}</span>
                     <span>Access {evidenceQualityLabel(provider.permissions)}</span>
-                    <Show when={provider.verificationExpected === false}>
+                    <Show when={optionalVerification}>
                       <span>Verification Optional</span>
                     </Show>
                   </span>
                 </span>
               ),
             },
-          ),
-        ),
+          );
+        }),
       ),
       footerContent: row.protectionPosture?.providerStates.length ? (
         <p class="whitespace-normal text-[11px] leading-snug text-muted wrap-anywhere">
@@ -587,7 +589,16 @@ const buildCoverageDetailSections = (row: WorkloadCoverageRow): DetailSection[] 
     },
   ]);
 
-const BackupAvailabilityComparison = lazy(() => import('./BackupAvailabilityComparison'));
+function BackupAvailabilityComparison(props: { task: CoverageTask; newestBackupMs?: number }) {
+  // Reading a pending resource would suspend the table and detach the focused
+  // disclosure. Keep the evidence visible while this optional module loads.
+  const [comparison] = createResource(() => import('./BackupAvailabilityComparison'));
+  return (
+    <Show when={!comparison.loading && comparison()?.default} keyed>
+      {(Comparison) => <Comparison {...props} />}
+    </Show>
+  );
+}
 
 // Several points can share a reader, location and rounded age. Tapping a point
 // shows what tells it apart, in the same shape as its By date record.
@@ -726,17 +737,17 @@ export function ProxmoxCoverageTable(props: {
     const width = containerWidth();
     return typeof width === 'number' && width > 0 ? getCoverageLayoutForContainer(width) : 'full';
   });
-  // Rows stay on one line at every width. The PVE connection is named inline
-  // only when the rows span more than one, where it tells namesakes apart;
-  // the drawer always shows it in full.
+  // The first layout with a Node column still needs the smaller gutters
+  // to fit full protection and task labels beside their dots.
+  const narrow = () => layoutMode() === 'compact' || layoutMode() === 'basic';
+  const cellGap = () => (narrow() ? 'gap-1' : 'gap-2');
   const showWorkloadConnection = createMemo(
     () =>
       props.showWorkloadConnection ??
       hasMultipleConnections(props.rows.map((row) => getBackupWorkloadPVEConnection(row.workload))),
   );
-  // On a phone the name column is narrow; the VM id and connection beside the
-  // name cut it to a few letters. There they stay only for namesakes, the rows
-  // they tell apart; the disclosure label and the drawer always carry both.
+  // Keep compact rows short unless the VM ID and connection distinguish
+  // namesakes. The disclosure label and drawer always carry both.
   const sharedNames = createMemo(() => {
     const counts = new Map<string, number>();
     for (const row of props.identityRows ?? props.rows) {
@@ -902,10 +913,15 @@ export function ProxmoxCoverageTable(props: {
                   const explanation = () => postureExplanation(row, props.guestMatchingUnavailable);
                   const workloadReason = () => {
                     if (row.posture === 'unprotected') return unprotectedBackupReason(row);
-                    // Compact rows already name the reason in Status. A group keyed
-                    // by the posture itself would repeat the visible state.
-                    if (layoutMode() === 'compact') return null;
                     const key = backupExceptionGroupKey(row);
+                    // Both future dates display as "Bad date" in compact Status.
+                    // Name the affected date without requiring a hover or expansion.
+                    if (
+                      layoutMode() === 'compact' &&
+                      key !== 'backup-future-dated' &&
+                      key !== 'verification-future-dated'
+                    )
+                      return null;
                     return key && key !== row.posture ? backupExceptionGroupLabel(key, null) : null;
                   };
                   const evidence = createMemo(() =>
@@ -935,9 +951,9 @@ export function ProxmoxCoverageTable(props: {
                         data-proxmox-backup-row="coverage"
                       >
                         <TableCell
-                          class={`${getPlatformTableCellClassForKind('name')} text-base-content`}
+                          class={`${getPlatformTableCellClassForKind('name')} text-base-content ${narrow() ? '!pl-1 !pr-0.5' : ''}`}
                         >
-                          <div class="flex min-w-0 items-center gap-2">
+                          <div class={`flex min-w-0 items-center ${cellGap()}`}>
                             <PlatformResourceDetailToggleButton
                               expanded={isExpanded()}
                               resourceLabel={getBackupWorkloadDisclosureLabel(row.workload)}
@@ -946,8 +962,12 @@ export function ProxmoxCoverageTable(props: {
                               onToggle={() => props.onToggleExpand(row.key)}
                             />
                             <div class="min-w-0 flex-1">
-                              <div class="flex min-w-0 items-baseline gap-1.5">
-                                <span class="truncate font-semibold" title={row.workload.label}>
+                              <div class="flex min-w-0 items-baseline gap-1">
+                                {/* Let a short connection keep its width beside a long name. */}
+                                <span
+                                  class="min-w-3 max-w-fit flex-1 truncate font-semibold"
+                                  title={row.workload.label}
+                                >
                                   {row.workload.name || row.workload.label}
                                 </span>
                                 <Show
@@ -973,7 +993,7 @@ export function ProxmoxCoverageTable(props: {
                                 >
                                   {(connection) => (
                                     <span
-                                      class="min-w-0 truncate text-[10px] text-muted"
+                                      class="min-w-0 max-w-1/3 truncate text-[10px] text-muted"
                                       title={`PVE connection: ${connection()}`}
                                       data-backup-workload-connection
                                     >
@@ -1028,14 +1048,10 @@ export function ProxmoxCoverageTable(props: {
                         </Show>
                         <TableCell
                           class={`${getPlatformTableCellClassForKind('text')} ${
-                            layoutMode() === 'compact' ? '!pl-1 !pr-0.5' : ''
+                            narrow() ? '!pl-1 !pr-0.5' : ''
                           }`}
                         >
-                          <div
-                            class={`flex items-center ${
-                              layoutMode() === 'compact' ? 'gap-1' : 'gap-2'
-                            }`}
-                          >
+                          <div class={`flex items-center ${cellGap()}`}>
                             <StatusDot
                               size="sm"
                               variant={effectivePostureVariant()}
@@ -1045,7 +1061,7 @@ export function ProxmoxCoverageTable(props: {
                             <div class="min-w-0">
                               <span
                                 title={explanation()}
-                                class={`block truncate text-[11px] font-medium ${statusWordToneClass(
+                                class={`block text-[11px] font-medium whitespace-normal ${statusWordToneClass(
                                   effectivePostureVariant(),
                                 )}`}
                               >
@@ -1115,8 +1131,8 @@ export function ProxmoxCoverageTable(props: {
                         <Show when={columnVisible('task')}>
                           <TableCell
                             class={`${
-                              layoutMode() === 'compact'
-                                ? 'px-0 py-1'
+                              narrow()
+                                ? 'px-0 py-1 text-[11px]'
                                 : getPlatformTableCellClassForKind('text')
                             } text-base-content`}
                           >
@@ -1138,7 +1154,7 @@ export function ProxmoxCoverageTable(props: {
                                     when={!row.taskCandidates?.length}
                                     fallback={
                                       <div
-                                        class="flex items-center justify-center gap-2 sm:justify-start"
+                                        class={`flex items-center justify-center ${cellGap()} sm:justify-start`}
                                         title={TASK_ORDER_NOTICE}
                                       >
                                         <StatusDot size="sm" variant="warning" ariaHidden />
@@ -1155,7 +1171,7 @@ export function ProxmoxCoverageTable(props: {
                                 }
                               >
                                 {(task) => (
-                                  <div class="flex items-center gap-2">
+                                  <div class={`flex items-center ${cellGap()}`}>
                                     <StatusDot
                                       size="sm"
                                       variant={taskWordVariant(task().label)}
@@ -1163,7 +1179,7 @@ export function ProxmoxCoverageTable(props: {
                                       ariaHidden
                                     />
                                     <span
-                                      class={`truncate ${statusWordToneClass(
+                                      class={`whitespace-normal wrap-anywhere ${statusWordToneClass(
                                         taskWordVariant(task().label),
                                       )}`}
                                     >

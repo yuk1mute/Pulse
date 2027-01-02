@@ -1406,6 +1406,34 @@ func TestClassifyNotificationError(t *testing.T) {
 
 func TestWriteTestNotificationError(t *testing.T) {
 	t.Parallel()
+	t.Run("a lost mail verdict asks for an inbox check first", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		err := fmt.Errorf("send test: %w", &notifications.EmailAcceptanceUnconfirmedError{Err: io.EOF})
+		writeTestNotificationError(w, err, http.StatusBadRequest)
+		var resp map[string]string
+		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, "Delivery unconfirmed. Check your inbox before testing again.", resp["error"])
+		assert.Equal(t, err.Error(), resp["detail"])
+		assert.Equal(t, "unknown", resp["failureClass"])
+		assert.NotContains(t, resp, "connectionIssue")
+	})
+	t.Run("refused recipient after acceptance includes the address only in details", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		reply := &textproto.Error{Code: 550, Msg: "no such mailbox"}
+		refusal := &notifications.EmailRecipientsRefusedError{
+			Recipients: []string{"gone@example.test"},
+			Err:        fmt.Errorf("RCPT TO failed for gone@example.test: %w", reply),
+		}
+		err := notifications.FailWithClass(notifications.NotificationFailureRejected, refusal)
+		writeTestNotificationError(w, fmt.Errorf("email test: %w", err), http.StatusBadRequest)
+		var resp map[string]string
+		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, "some_recipients_refused", resp["code"])
+		assert.NotContains(t, resp, "emailRefusal")
+		assert.Equal(t, "rejected", resp["failureClass"])
+		assert.NotContains(t, resp["error"], "@")
+		assert.Equal(t, "gone@example.test\n"+reply.Error(), resp["detail"])
+	})
 	t.Run("classified error returns JSON with detail and failureClass", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		err := fmt.Errorf("dial tcp smtp.gmail.com:587: connect: connection refused")
@@ -1419,6 +1447,7 @@ func TestWriteTestNotificationError(t *testing.T) {
 		assert.Equal(t, "Could not connect to the server: check host, port, and firewall settings", resp["error"])
 		assert.Equal(t, "dial tcp smtp.gmail.com:587: connect: connection refused", resp["detail"])
 		assert.Equal(t, string(notifications.NotificationFailureConnectivity), resp["failureClass"])
+		assert.NotContains(t, resp, "connectionIssue", "a text-only error has no typed connection cause")
 	})
 
 	t.Run("unclassified error returns JSON without detail and unknown failureClass", func(t *testing.T) {
@@ -1440,11 +1469,19 @@ func TestWriteTestNotificationError(t *testing.T) {
 			name      string
 			err       error
 			wantClass notifications.NotificationFailureClass
+			wantIssue string
 		}{
 			{
 				name:      "unexpected EOF stays connectivity despite TLS hint in summary",
 				err:       fmt.Errorf("read smtp response: %w", io.EOF),
+				wantIssue: "interrupted",
 				wantClass: notifications.NotificationFailureConnectivity,
+			},
+			{
+				name:      "deadline without a provider reply",
+				err:       context.DeadlineExceeded,
+				wantClass: notifications.NotificationFailureConnectivity,
+				wantIssue: "timeout",
 			},
 			{
 				name:      "SMTP 450 mailbox unavailable is retryable server_error",
@@ -1455,6 +1492,11 @@ func TestWriteTestNotificationError(t *testing.T) {
 				name:      "SMTP 502 command not implemented is configuration",
 				err:       &textproto.Error{Code: 502, Msg: "command not implemented"},
 				wantClass: notifications.NotificationFailureConfiguration,
+			},
+			{
+				name:      "unattributed SMTP reply cannot identify a refused address",
+				err:       &textproto.Error{Code: 550, Msg: "MAIL FROM failed"},
+				wantClass: notifications.NotificationFailureRejected,
 			},
 			{
 				name:      "SMTP 535 authentication failed is authentication",
@@ -1477,6 +1519,12 @@ func TestWriteTestNotificationError(t *testing.T) {
 				var resp map[string]string
 				assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 				assert.Equal(t, string(tc.wantClass), resp["failureClass"])
+				assert.NotContains(t, resp, "emailRefusal")
+				if tc.wantIssue == "" {
+					assert.NotContains(t, resp, "connectionIssue")
+				} else {
+					assert.Equal(t, tc.wantIssue, resp["connectionIssue"])
+				}
 			})
 		}
 	})
@@ -1492,6 +1540,7 @@ func TestTestWebhookReturnsAuthoritativeFailureClass(t *testing.T) {
 			response  string
 			err       error
 			wantClass notifications.NotificationFailureClass
+			wantIssue string
 		}{
 			{
 				name:      "declared HTTP 423 stays server_error",
@@ -1512,6 +1561,7 @@ func TestTestWebhookReturnsAuthoritativeFailureClass(t *testing.T) {
 				status:    0,
 				response:  "",
 				err:       fmt.Errorf("post webhook: %w", io.EOF),
+				wantIssue: "interrupted",
 				wantClass: notifications.NotificationFailureConnectivity,
 			},
 			{
@@ -1540,6 +1590,12 @@ func TestTestWebhookReturnsAuthoritativeFailureClass(t *testing.T) {
 				var resp map[string]interface{}
 				assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 				assert.Equal(t, string(tc.wantClass), resp["failureClass"])
+				assert.NotContains(t, resp, "emailRefusal")
+				if tc.wantIssue == "" {
+					assert.NotContains(t, resp, "connectionIssue")
+				} else {
+					assert.Equal(t, tc.wantIssue, resp["connectionIssue"])
+				}
 				assert.NotEmpty(t, resp["error"])
 			})
 		}

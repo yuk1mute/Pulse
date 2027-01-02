@@ -84,6 +84,9 @@ says its update is still being prepared. Unknown, failed and old negative
 responses must not fall through to a green currency claim. The update store
 persists the additive fields, refreshes preparing results after five minutes,
 and refreshes legacy negative cache instead of treating it as verified.
+After a failed check the panel shows the store's error, which carries the reason
+and next step, and says "Not checked yet" only when no check has been tried.
+`getUpdateCheckedLabel` owns that rule, and keeps the age of an earlier good check.
 An existing installable offer can coexist with a newer preparing version.
 A preview that is newer than the latest stable release reads as ahead of
 stable, never as up to date: the panel names the latest stable version and, on
@@ -3769,8 +3772,10 @@ green, renders through `PlatformIssueReason`
 first reason on the row's single line in the tone's colour, a count for the
 rest, every reason in the title and screen-reader text, and an empty cell for
 a healthy row. TrueNAS storage and the vSphere Datastores and Networks tables
-consume it, and the column stays desktop-only on each of them; a platform
-table must not hand-roll its own reason cell. On vSphere Datastores and
+consume it, and the column stays desktop-only on each of them. Where phones
+hide the column, each table shows the first reason under the row's name through
+the component's `phoneOnly` form; TrueNAS storage leaves out a stale reason its
+badge already gives. A platform table must not hand-roll its own reason cell. On vSphere Datastores and
 Networks the Hosts list shows only from a 72rem container, where it reads
 instead of truncating, and the drawer keeps it at every width.
 vSphere tables that carry a vCenter column (hosts, health signals, activity)
@@ -6900,8 +6905,10 @@ resource drawer, the provider "Platform details" that had their own disclosure.
 While the host drawer is open, its Hardware card follows changes to the same
 logical CPU count as the facts line. If the count becomes unavailable, the
 card shows `Unknown`.
-Facts state used amounts only while the resource is online or running and its
-memory observation, if any, is current. A row is lifted when it is warning- or
+Facts state used amounts while the resource reports, including in warning, and
+only from a reading the charts above them also treat as current. The Proxmox
+Nodes table likewise keeps a warning node's readings while its agent or Proxmox
+reports, and blanks them once it is offline or stale. A row is lifted when it is warning- or
 danger-toned or carries `lift` (an available container image update), unless
 one of the resource's own alerts already states it
 (`getAlertStatedRowLabels`, `partitionDrawerExceptionRows`): a container's
@@ -8664,6 +8671,14 @@ through the shared presentation helpers in
 `frontend-modern/src/pages/Alerts.tsx` and
 `frontend-modern/src/features/alerts/OverviewTab.tsx` to fork their own filter
 button styling.
+Keep the selection visible above the first event. Use the shared
+`IncidentEventFilters` disclosure to change it in both layouts.
+Use `getAlertTimelineEventTypeLabel` for both filters and event counts.
+Localize the selection in the shared catalog. Keep the event identifiers
+unchanged. See `alertOverviewPresentation.test.ts` and `i18n.test.ts`.
+Use `IncidentEventFilterReset` for the empty selection and reset action
+in both panels. Leave room between the focus outline and the first row of
+controls. See `IncidentTimelinePanel.test.tsx` for focus after a reset.
 
 Alert incident acknowledged badges, event cards, and note-editor controls must
 also route through `frontend-modern/src/utils/alertIncidentPresentation.ts`
@@ -10412,12 +10427,35 @@ The destinations-tab delivery log renders through the shared `Card` primitive
 in the feature-owned `AlertDeliveryLogCard`. Outcome badges use the
 plain-language labels from `alertDestinationsPresentation` rather than queue
 vocabulary. Current failures pair an emphasized cause with a short next step.
-Apprise rows identify the server or command and timeout for connection
-problems. A service error calls out possible delivery to some targets.
-The first relevant attempt shows its instruction. An identical instruction on
-the next row moves into its native diagnostic disclosure. Filtering makes
-the first visible correction readable again. Keep the sent and test-message
+When Pulse recorded a connection issue, show that cause on the row.
+The filter still groups all connection problems. Only show general
+connection guidance if a current row needs it. An incomplete reply
+calls for checking the destination before retrying. An Apprise timeout
+points to its targets and timeout setting. An Apprise service error
+calls out possible delivery to some targets.
+For mixed mail acceptance use one amber Sent to some badge with a
+single next step. Keep the original attempt count and recovery label.
+Reserve green Sent for a transaction with no recorded refusal.
+For a rejected email, use the recorded refusal as the test heading and
+keep one instruction visible. Activity and rehearsals use the same
+diagnosis. See `AlertDestinationTestResultBanner.test.tsx` and
+`AlertDeliveryLogCard.test.tsx`.
+For an interrupted email with a recorded refusal before the body, show
+the recipient check. Preserve the existing advice on interrupted replies
+without that evidence. See `alertDestinationsPresentation.test.ts`.
+The scrolling list reserves room at both edges for focus rings.
+The matching negative margins keep rows aligned with filters above.
+Within a group button, only the first name can take an ellipsis.
+Keep its full accessible name and let every expanded label wrap.
+See `AlertDeliveryLogCard.test.tsx`.
+Show each distinct instruction on its first visible attempt. Later rows
+keep it in Technical details even when a success or a different problem
+intervenes. Recompute the first visible step after filtering. Keep the sent and test-message
 caveats in the log summary and the retention windows inside the disclosure.
+Keep the attempt count visible after a successful retry. An interruption
+can leave that success as the only saved response. The count describes
+attempts, never the number of copies that reached a recipient. A first
+try needs no count. The restart cases in the delivery suite check both.
 One compact `FormSelect` presents the destinations and their counts. Its
 accessible label stays constant as options change. The overview and
 notifications headers omit generic instructions in every locale.
@@ -10602,6 +10640,16 @@ listener of its own. Snooze never moves, so its dialog state survives a
 breakpoint crossing. The More button keeps its existing catalog labels and
 sets `aria-controls` only while its region is rendered.
 
+Alert cards use the incident row key from History. A new snapshot of the
+same occurrence keeps its row controls and any open Snooze dialog. A new
+start time resets them. A pending Snooze or Resume keeps the active button
+focusable with `aria-disabled` and rejects repeated activation. Other presets
+remain disabled. The same focus rule applies to acknowledgement actions
+on one alert, a group or all alerts. Use a live region for confirmation
+and report errors in place so notices cannot cover the next control.
+See `AlertSnoozeAction.test.tsx` and
+`OverviewTab.acknowledgementbusy.test.tsx`.
+
 ### Alert cards deep-link guests through the workloads route search
 
 `AlertOverviewAlertCard` builds a guest alert's link with
@@ -10643,12 +10691,27 @@ route-owned search prompts on every keystroke (`shouldConfirmAlertsLeave`).
 ### Alert groups use the shared localization boundary
 
 Alert group disclosure and group acknowledgement copy routes through
-`alertOverviewPresentation` and the shared English, German, and Spanish
+`alertOverviewPresentation` and the shared English, German, Spanish and French
 catalogs. The presentation distinguishes a backend-declared shared-system
 relationship (`linked signal(s)`) from multiple detectors on the exact same
 resource (`related`) while keeping expansion and acknowledgement controls in
 the existing alert surface. Components must not hardcode this vocabulary or
 render the backend correlation reason or key as operator copy.
+
+Acknowledge and undo keep the reading and any error at full contrast.
+Use the row background and check mark to indicate acknowledgement.
+Keep both counts of a partial result in one message.
+Keep the outcome beside the action. Show a group failure with the
+group even if only one member still needs attention. Reserve the
+message above the list for Acknowledge all.
+
+One button covers each set of alerts. A row handles one. Acknowledge all
+includes every unacknowledged alert, including those hidden by filters.
+Only offer Acknowledge group when it covers at least two alerts and
+leaves other alerts alone. The mail gateway pair keeps both row actions
+and one shared action when it is the only group.
+See `OverviewTab.pmgMessageAge.test.tsx` and
+`OverviewTab.acknowledgementbusy.test.tsx`.
 
 The labels retain singular/plural behavior, use the existing responsive button
 primitives, and introduce no parallel group component. Localization and
@@ -12100,6 +12163,10 @@ body nor JSON parser details enter the rendered error. This is a failed read,
 not an empty-state or a new error surface; full retry, normal status filters,
 phone columns and disclosure interactions retain their existing owners.
 
+The Error column needs a 60rem table. Below that, the row shows the job's error
+under the guest name, clamped to three lines because Proxmox reports whole
+commands. The row details keep the full text at every width.
+
 
 ### By date retains literal restore-point date evidence
 
@@ -12528,15 +12595,34 @@ name from visible content, and stack their buttons below the text under `sm`.
 
 ### Email destination inline validation and saved-password re-entry controls (20 December 2026)
 
-`frontend-modern/src/components/Alerts/EmailProviderSelect.tsx` and the alerts destination hooks (`helpers.ts`, `types.ts`, `useAlertDestinationsState.ts`, `useAlertDestinationsTabState.ts`, `useAlertsConfigurationState.ts`) reuse existing `FormSelect`, `FormTextarea`, `TagInput`, and form control primitives while presenting inline red `role="alert"` validation beneath `SMTP server`, `SMTP port`, `From address`, `Password / API key`, and `Recipients (one per line)` with `aria-invalid`, `aria-describedby`, and `min-h-11 sm:min-h-0` quick-fix buttons, plus explicit saved vs unset password placeholders. Shared primitives are unchanged; verified by `EmailProviderSelect.test.tsx`, `alertEmailPresentation.test.ts`, `SharedPrimitives.guardrails.test.ts`, and desktop/mobile browser captures on `/alerts/notifications`.
+`frontend-modern/src/components/Alerts/EmailProviderSelect.tsx` and the
+destination hooks reuse `FormSelect`, `FormTextarea`, `TagInput` and form
+controls. Keep `role="alert"`, `aria-invalid`, `aria-describedby` and
+`min-h-11 sm:min-h-0` quick fixes on the server, port, sender, password
+and recipients. Describe an empty password or API key once. Remove the
+saved value hint when it no longer applies. In `NotificationSetupDialog`,
+focus the reason on each blocked test, skip, read, save or activation.
+The form scrolls independently of the action buttons. Keep the Apprise
+certificate warning after its checkbox and describe the checkbox with
+it. Reveal both using the scroll padding reserved by the Save bar.
 
 ### Alert delivery activity destination triage and 44px phone filter touch targets (20 December 2026)
 
+When Pulse cannot save delivery records, name that problem once. Use
+the heading for a single storage problem. Keep a separate cause inline
+when several checks fail. Point an administrator to disk space and write
+permissions. A viewer can ask an administrator. Show Retry and Dismiss
+only for known stopped deliveries with the existing permissions. When
+live counts are unavailable, omit a details panel that would repeat
+only the failure count. Keep the distinction for stopped retries.
+See `AlertDeliveryHealthCard.test.tsx` and `alertDestinationsPresentation.test.ts`.
+
 The cause filter and active row use `Delivery unconfirmed` for `unknown`.
 After a successful retry, the original row pairs `Sent later` with
-`Earlier attempt unconfirmed`. Keep the inbox check on active email
-problems and the original error in `Technical details`. This uses the
-existing disclosure, filters and touch targets.
+`Possible duplicate` for an unconfirmed delivery or an interrupted
+reply. Keep the inbox check on active email problems and the original
+error in `Technical details`. Explain repeated copies in the existing
+disclosure below the list.
 
 `frontend-modern/src/features/alerts/AlertDeliveryLogCard.tsx`, `AlertDeliveryHealthCard.tsx`, `AlertWebhookDestinationsSection.tsx`, `DestinationsTabContent.tsx`, and `frontend-modern/src/components/Alerts/WebhookConfigList.tsx` reuse existing `Card`, `Button`, and `SettingsPanel` primitives while adding destination filtering, fail-closed `Disabled`/`Removed` badges, `Open settings` focus-managed section jumps (`#email-notifications`, `#apprise-notifications`, `#webhook-notifications`, `[data-webhook-id]`), inline filtered-cause guidance when the degraded health card is absent, and `min-h-11 sm:min-h-0` (44px mobile) touch targets on delivery health and activity cause/destination filters. Shared primitives are unchanged; verified by `AlertDeliveryLogCard.test.tsx`, `AlertDeliveryHealthCard.test.tsx`, `DestinationsTab.recoveryediting.test.tsx`, `alertDestinationsPresentation.test.ts`, and comparable desktop/mobile browser captures on `/alerts/notifications`.
 
@@ -12567,10 +12653,20 @@ A test has one persistent status or alert beside its button. A second
 announcement in the notification popup would cover the next control on a
 phone and could outlast a corrected test. The heading alone confirms a
 successful webhook or Apprise test. Email adds a prompt to check the inbox.
+Keep Dismiss beside the outcome at phone widths. The error banner and
+rehearsal use `getAlertDeliveryLogDiagnosis` for the same cause and next
+step as the activity row. The banner keeps the response in Technical
+details along with the retry policy. Count shared retries once in the
+rehearsal and preserve each explanation in Delivery details.
 Keep the corrective action on a paused or failed test and let people expand
 any technical detail. Restore focus after the busy state and on Dismiss.
 A late response must leave another focused control or a different scroll
 position alone.
+
+On Notifications, keep the custom JSON example and variables in the
+Message format disclosure. Open it for a saved template. Show an error
+even when the disclosure closes. Clearing the text must keep the field
+and keyboard focus until the user closes it.
 
 The alert settings Save bar measures its overlap with the app scroll area.
 The scroll area reserves the larger of that inset and the mobile navigation
@@ -12587,7 +12683,10 @@ scroll targets use the available space.
 
 `InfrastructureMapSurface.tsx` passes `patrolFor` to `renderMapSceneMarkup`.
 Tiles keep the Patrol state in their accessible names and inspectors. Only a
-warning draws a dot. `renderMapSceneToSvg` omits these dots from exports.
+Patrol warning draws the solid badge. The tile and the **Patrol finding**
+legend entry share `MAP_PATROL_MARK`. The key follows visible findings even
+when the shortcut is unavailable. The badge belongs to the tile's existing
+hit target. `renderMapSceneToSvg` omits it from exports.
 The standalone Map offers **Open Patrol** in spare toolbar space when a
 visible tile has a warning and the session can use Patrol. The link stays
 out of kiosk, hidden-name and read-only views. It never adds a toolbar row.
@@ -12662,9 +12761,10 @@ in a browser, by `tests/integration/tests/101-summary.spec.ts`.
 is. It never shows state, which stays green, amber and red, and never marks a
 control, which stays blue. Nothing else uses its hue: the busiest workload I/O
 band is indigo and the Map's sixth network is teal. `PulsePatrolLogo.tsx` keeps its colour
-in navigation and on Patrol's own controls. Resource tables and Map tiles use
-only an amber dot for attention. Routine checks have no visible mark at any
-width. Proofs: `PulsePatrolLogo.test.tsx`, `PatrolWatchMark.test.tsx`,
+in navigation and on Patrol's own controls. Resource tables use an amber
+dot for attention. On the Map the infinity symbol in a solid Patrol badge
+identifies a finding independently of the health dot. Routine checks have
+no visible mark at any width. Proofs: `PulsePatrolLogo.test.tsx`, `PatrolWatchMark.test.tsx`,
 `patrolColour.test.ts`, `infrastructureMapDiagram.test.ts` and
 `AppLayout.test.tsx`.
 
@@ -13031,3 +13131,11 @@ refresh. A code it doesn't know falls back to the recorded summary. Proof: `aptA
 `storage.topConsumers` summary (falling back to `topConsumers` when `consumerIds` is absent or empty) so
 PBS datastores and storage pools link every attributed guest on the Map. No shared primitive changed.
 Proof: `infrastructureMapModel.test.ts`.
+
+### Guest agent readings choice in Collection scope (29 December 2026)
+
+`NodeModalMonitoringSection.tsx` offers **Turn off guest agent readings** in
+Collection scope on PVE connections (`Pulse#2439`). It remains available when VM collection is off because Diagnostics runs independently. Guided setup omits it. Its help states
+what is lost. The guest drawer shows guest agent readings as **Turned off** and names
+the setting unless lock or backup warnings take priority. Proof: `NodeModalMonitoringSection.test.tsx`,
+`GuestDrawerOverview.agent-state.test.tsx`.

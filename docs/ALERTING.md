@@ -170,6 +170,15 @@ alerts carry no resource tags, destinations with a tag filter will not match
 them. Only Ceph pool capacity thresholds are configured under
 **Alerts → Thresholds**.
 
+For Proxmox VE replication jobs, Pulse opens a warning alert when a job has
+failed twice in a row. One failed run does not alert. The alert is on the
+replicated guest, one per job, and says how many runs failed, when the last good
+sync was and what Proxmox reported. It clears after a good sync, or when the job
+is disabled or deleted. Turning off alerts for the guest, or for all guests,
+turns this one off too, and `pulse-no-alerts` and `pulse-monitor-only` tags
+apply. Pulse does not alert on a job that is late but not failing. See
+[Proxmox replication freshness](RECOVERY.md#proxmox-replication-freshness).
+
 For Linux `md` RAID arrays reported by a host agent, Pulse raises a critical
 alert when an array is degraded, has failed devices, is missing required active
 members, or enters a faulted, offline, removed, or unavailable state, and a
@@ -406,6 +415,12 @@ takes you to the affected destinations in **Alerts → Notifications**.
   records. **Sent** means Pulse sent the message. Only the destination can
   confirm arrival. Test messages skip this log.
 
+  **Sent to some** means the mail server refused at least one address.
+  Pulse won’t resend the message. Under **Email**, send a test and open
+  **Technical details** if the server still refuses an address.
+  Pulse sends recoveries only to addresses the server accepted for
+  the alert or a reminder.
+
   If you edit a destination, save it, send one **Test**, and check that it
   arrives at the intended destination. The test uses your current settings.
   Retained deliveries still use the settings saved when they were queued.
@@ -528,9 +543,12 @@ before deciding whether to retry.
   redirecting to `https://`, or redirecting to another host or port) also fails
   here immediately as a configuration problem. Update the saved destination to
   its final `https://` URL instead of relying on a redirect.
-- **Rejected by destination:** the server answered but refused the message,
-  such as an HTTP 400 or 404, or a mail server refusing a recipient. Check the
-  URL path, recipient and any custom payload template. For Discord HTTP 400
+- **Rejected by destination:** for **Sender refused**, use a From address
+  your mail server allows. For **Recipient refused**, check the addresses
+  and sending permissions. If the server disconnects after refusing an
+  address, Pulse retries the others. For **Message refused**, check size
+  and content limits. For HTTP 400 or 404, check the URL and any custom template.
+  For Discord HTTP 400
   failures from empty embed fields (such as system alerts without a node) or
   oversized grouped messages, see
   [Discord embed limits and long messages](WEBHOOKS.md#discord-embed-limits-and-long-messages).
@@ -549,9 +567,10 @@ before deciding whether to retry.
   see [ntfy message size limit](WEBHOOKS.md#ntfy-message-size-limit).
 - **TLS failure:** certificate trust, expiry or hostname did not match, or an
   `https://` URL reached a plain HTTP server.
-- **Connectivity failure:** DNS, a firewall, a refused connection or a timeout
-  between the Pulse server and the destination. Test reachability from the
-  Pulse server or container, not from your browser.
+- **Connectivity failure** includes failed name lookups, refusals and timeouts.
+  Check the server name, DNS and port from the Pulse server or container.
+  If the attempt says **No complete reply**, check for the message before
+  retrying. It may have arrived.
 - **Rate limited:** either the destination provider asked Pulse to slow down, or
   the delivery hit Pulse's own local per-minute send cap (**60 emails per
   minute** by default for SMTP, or **10 requests per minute** per webhook URL).
@@ -562,8 +581,8 @@ before deciding whether to retry.
   as an HTTP 5xx or a temporary SMTP 4xx reply.
 - For **Delivery unconfirmed**, open **Technical details** in **Recent delivery
   activity**. A mail server can accept an email and lose the reply. Check the
-  inbox before retrying. **Sent later** with **Earlier attempt unconfirmed**
-  means the retry succeeded. You may receive two copies.
+  inbox before retrying. For any destination, **Sent later** with
+  **Possible duplicate** means the retry succeeded. You may receive two copies.
 
 ### Read inline destination test results
 
@@ -572,68 +591,72 @@ stays beside the destination until you dismiss it or test again.
 
 - **Test passed** means the destination accepted the test. For email, check
   your inbox.
+- **Sent to some** means the server accepted only part of the list. Open
+  **Technical details** to find the refused addresses.
 - **Test sent, delivery paused** means only tests can go out. Select **Turn on
   delivery** at the top of the page or ask an administrator. The warning
   clears when delivery resumes.
-- **Test failed** shows what to check. **Not retried** marks a cause you need
-  to fix first. Open **Technical details** to copy the server response. If
-  Pulse cannot identify the cause, it shows the error directly.
+- **Test failed** shows what to check. Open **Technical details** to copy
+  the server response. There, **Not retried** marks a cause you need to fix
+  first. If Pulse cannot identify the cause, it shows the error directly.
+  For **Name lookup failed**, check the hostname and DNS from Pulse.
+  For **Connection refused**, check the service and port. If Pulse got
+  **No complete reply**, look for the message before testing again.
+  For **Delivery unconfirmed**, check your inbox first.
 
 Editing a setting clears a successful result. A failure stays visible with
 **Settings changed since this test. Send another test to verify.** Select
 **Dismiss** to close it.
 
-A direct test checks one destination. Use **Delivery rehearsal** below to
-check saved routing, retries and recovery.
+Each email test makes one attempt. Use **Delivery rehearsal** below to check
+saved routing, retries and recovery.
 
 ### Rehearse the saved delivery path
 
-In **Alerts → Notifications**, expand **Delivery rehearsal**. Save or discard
-settings edits first: the rehearsal uses saved email, webhook and Apprise
-destinations, never an unsaved destination draft.
+In **Alerts → Notifications**, save or discard your edits, then expand
+**Rehearse alert delivery**. Pulse uses your saved email, webhook and
+Apprise settings.
 
 1. Choose a severity and optional comma-separated routing tags, then select
    **Send rehearsal alert**. The message is clearly labelled as a rehearsal.
-2. Check **Notification admission** and each destination.
+2. Check each destination under **Delivery results**.
 
    - **Passed** means the destination accepted the alert.
-   - **Failed** means Pulse stopped without confirmation. Read the cause
-     next to the destination. A refused retry can follow a lost reply.
+   - For **Failed**, read the cause next to the destination.
+     A refused retry can follow a lost reply.
      Check for the message before trying again.
+   - **Sent to some** counts as a partial send. Pulse skips refused
+     addresses when it sends the recovery.
    - **Not retried** means a permanent error stopped delivery on the first attempt.
-   - **Suppressed** means a rule blocked delivery. **Pending** and **Deferred**
-     include grouping, quiet hours and retries. **Unavailable** means the
-     result is unknown.
+   - **Suppressed** means a rule blocked delivery or the rehearsal ended
+     before a retry. Open **Delivery details** for the cause.
+   - **Pending** and **Deferred** include grouping, quiet hours and retries.
+     **Unavailable** means the result is unknown.
 
    When Pulse can read your settings, it marks destinations that are
    **Disabled** or **Removed**. Use **Open settings** to fix a destination
    that still exists.
 
-3. Confirm receipt in the intended inbox or service. When ready, select
-   **Send recovery and finish rehearsal**. This cancels pending firing messages
-   and sends recovery only to destinations with a successful firing receipt for
-   that rehearsal occurrence, subject to the saved recovery policy. Once
-   recovery is requested or started, the rehearsal report adds a **Recovery
-   delivery** summary line.
+3. Check your inbox or service, then select **Send recovery and finish**.
+   Pulse cancels pending alerts. Only destinations that accepted this alert
+   can receive a recovery, subject to your recovery settings. The report
+   adds a **Recovery delivery** summary line.
 
-Rehearsals use the ordinary routing, grouping, persistent queue, transports,
-retry budgets and recovery receipts. They create no infrastructure incident and
-do not test metric detection, resource acknowledgement/maintenance, push delivery,
-or the independent external watchdog. Failed queue admission never falls back
-to a direct rehearsal send. Recent delivery activity retains actual attempts.
-Failed rehearsals affect ordinary delivery health, and the collapsed **Rehearse
-alert delivery** header shows the failure count (for example **Last rehearsal:
-N failed** or **N failed** beside **In progress**). Expand **Delivery details**
-for `Attempts`, `Next eligible check`, redacted transport diagnostics, failure
-categories, and recovery guidance.
-The sample uses the performance-alert quiet-hours category, including the saved
-setting for suppressing critical performance alerts.
+Rehearsals follow your routing, grouping and quiet hours for performance
+alerts, including critical alerts. They share rate limits and retries with
+real alerts. Retries and stopped deliveries affect delivery health.
+**Rehearse alert delivery** shows failures and partial sends even when closed.
+Check **Recent delivery activity** for each attempt. Expand **Delivery
+details** for the error and next eligible check.
 
-Results survive reloads and restarts. The latest 20 rehearsals are shown from a
-seven-day history. Finish the current rehearsal before starting another. An
-unconfirmed request must be refreshed or retried with its original ID, never
-assumed failed and resent as a new rehearsal. Expiration cancels remaining
-rehearsal work without inventing delivery or recovery.
+The sample creates no incident. It skips detection, acknowledgement,
+maintenance, push notifications and the external watchdog. If Pulse cannot
+queue a message, it skips that delivery.
+
+Finish the current rehearsal before starting another. If a request times
+out, refresh or retry the same request. Starting over can send a second
+alert. Pulse shows up to 20 results from the past seven days, including
+after a restart. After seven days, any remaining deliveries stop.
 
 If the Test succeeds but the incident does not arrive, follow
 [missing alert notifications](TROUBLESHOOTING.md#test-succeeds-but-real-alerts-are-missing)

@@ -35,10 +35,10 @@ import {
   ALERT_DESTINATIONS_EMAIL_OFF_MESSAGE,
   ALERT_DESTINATIONS_EMAIL_PANEL_TITLE,
   ALERT_DESTINATIONS_EMAIL_TEST_FAILURE,
-  ALERT_DESTINATIONS_LOAD_ERROR_RISK_NOTICE,
   ALERT_DESTINATIONS_RETRYING_LABEL,
   ALERT_DESTINATIONS_RETRY_LABEL,
   ALERT_DESTINATIONS_WEBHOOK_LOAD_ERROR,
+  getAlertDeliveryLogDiagnosis,
   getAlertDeliveryLogFailureClassGuidance,
   getAlertDeliveryLogFailureClassLabel,
   getAlertDeliveryLogNextStep,
@@ -51,6 +51,7 @@ import {
   getAlertDestinationsHeldEventsLoading,
   getAlertDestinationsHeldEventsUnavailable,
   getAlertDestinationsAppriseApiKeyHeaderIssue,
+  getAlertDestinationsAppriseApiKeyHint,
   getAlertDestinationsAppriseApiKeyIssue,
   getAlertDestinationsAppriseBlockingIssue,
   getAlertDestinationsAppriseConfigKeyIssue,
@@ -76,7 +77,6 @@ import {
   getAlertDestinationsDeliveryRetryLabel,
   getAlertDestinationsEmailTestFailure,
   getAlertDestinationSeverityLabel,
-  getAlertDestinationsLoadErrorBanner,
   getAlertDestinationsRetryLabel,
   getAlertDestinationsStatusLabel,
   getAlertDestinationsWebhookLoadError,
@@ -84,24 +84,11 @@ import {
 } from '@/utils/alertDestinationsPresentation';
 
 describe('alertDestinationsPresentation', () => {
-  it('returns canonical destinations load error copy', () => {
-    expect(ALERT_DESTINATIONS_CONFIG_LOAD_ERROR).toBe(
-      'Unable to load notification settings. Your existing configuration could not be retrieved.',
-    );
+  it('names the settings that failed to load and gives one next step', () => {
+    expect(ALERT_DESTINATIONS_CONFIG_LOAD_ERROR).toBe('Unable to load notification settings.');
     expect(ALERT_DESTINATIONS_WEBHOOK_LOAD_ERROR).toBe('Unable to load webhook settings.');
-    expect(getAlertDestinationsConfigLoadError()).toBe(
-      'Unable to load notification settings. Your existing configuration could not be retrieved.',
-    );
-    expect(getAlertDestinationsWebhookLoadError()).toBe('Unable to load webhook settings.');
-  });
-
-  it('returns canonical destinations retry and warning copy', () => {
-    expect(ALERT_DESTINATIONS_LOAD_ERROR_RISK_NOTICE).toBe(
-      'Destination details and controls stay hidden until saved settings can be read. Retry to check access.',
-    );
-    expect(getAlertDestinationsLoadErrorBanner('Unable to load webhook settings.')).toBe(
-      'Unable to load webhook settings. Destination details and controls stay hidden until saved settings can be read. Retry to check access.',
-    );
+    expect(getAlertDestinationsConfigLoadError()).toBe(ALERT_DESTINATIONS_CONFIG_LOAD_ERROR);
+    expect(getAlertDestinationsWebhookLoadError()).toBe(ALERT_DESTINATIONS_WEBHOOK_LOAD_ERROR);
     expect(ALERT_DESTINATIONS_RETRY_LABEL).toBe('Retry');
     expect(ALERT_DESTINATIONS_RETRYING_LABEL).toBe('Retrying…');
     expect(getAlertDestinationsRetryLabel(false)).toBe('Retry');
@@ -178,11 +165,42 @@ describe('alertDestinationsPresentation', () => {
     expect(ALERT_DESTINATIONS_PUSH_SETUP_LINK_LABEL).toBe('Open Pulse Mobile settings');
   });
 
+  it('names a storage problem once and gives the next step for this session', () => {
+    const input = {
+      status: 'unavailable' as const,
+      storageUnsettled: true,
+      failed: 0,
+      deadLetter: 0,
+      completedRetentionDays: 7,
+      deadLetterRetentionDays: 30,
+    };
+    expect(getAlertDestinationsDeliveryHealthTitle(input)).toBe(
+      'Pulse cannot save delivery records',
+    );
+    const paused = { ...input, occurrenceUnavailable: true, failed: 2 };
+    expect(getAlertDestinationsDeliveryHealthTitle(paused)).toBe('Delivery paused');
+    for (const describe of [
+      getAlertDestinationsDeliveryHealthDescription,
+      getAlertDestinationsDeliveryHealthSummary,
+    ]) {
+      expect(describe(input)).toBe('Check server disk space and write permissions, then refresh.');
+      expect(describe(paused)).toBe(
+        'Pulse cannot verify active alerts or save delivery records. Check server logs, disk space and write permissions, then refresh. 2 failed deliveries retained for 7 days.',
+      );
+      expect(describe({ ...paused, failed: 0, canManageQueue: false })).toContain(
+        'Ask an administrator to check server logs, disk space and write permissions.',
+      );
+      expect(describe({ ...input, canManageQueue: false })).toBe(
+        'Ask an administrator to check server disk space and write permissions.',
+      );
+    }
+  });
+
   it('distinguishes retained terminal failures from recoverable retry attempts', () => {
-    expect(getAlertDestinationsDeliveryHealthTitle('degraded')).toBe(
+    expect(getAlertDestinationsDeliveryHealthTitle({ status: 'degraded' })).toBe(
       'Notification delivery needs attention',
     );
-    expect(getAlertDestinationsDeliveryHealthTitle('unavailable')).toBe(
+    expect(getAlertDestinationsDeliveryHealthTitle({ status: 'unavailable' })).toBe(
       'Notification delivery status is unavailable',
     );
     expect(
@@ -211,7 +229,8 @@ describe('alertDestinationsPresentation', () => {
       completedRetentionDays: 7,
       deadLetterRetentionDays: 30,
     });
-    expect(unsettled).toContain('waiting to save notification delivery records');
+    expect(unsettled).toContain('Check server disk space and write permissions, then refresh.');
+    expect(unsettled).not.toContain('Pulse cannot save delivery records');
     expect(unsettled).toContain('1 failed delivery');
     expect(unsettled).toContain('2 failed deliveries');
     expect(unsettled).not.toContain('send a test before relying on delivery');
@@ -230,8 +249,8 @@ describe('alertDestinationsPresentation', () => {
         deadLetterRetentionDays: 30,
       });
       expect(mixed).toContain('Restore a configuration backup and restart Pulse');
-      expect(mixed).toContain('until Pulse can verify active alerts');
-      expect(mixed).toContain('waiting to save notification delivery records');
+      expect(mixed).toContain('Pulse cannot verify active alerts or save delivery records.');
+      expect(mixed).toContain('Check server logs, disk space and write permissions');
       expect(mixed).toContain('2 failed deliveries');
     }
     expect(getAlertDestinationsDeliveryRefreshLabel()).toBe('Refresh delivery status');
@@ -413,6 +432,51 @@ describe('alertDestinationsPresentation', () => {
 });
 
 describe('alert destinations delivery log copy', () => {
+  it('uses the recorded connection issue and ignores error text on older attempts', () => {
+    const attempt = {
+      notificationId: 'update',
+      type: 'webhook',
+      outcome: 'retry' as const,
+      alertIds: ['cpu'],
+      alertCount: 1,
+      attempts: 1,
+      success: false,
+      failureClass: 'connectivity' as const,
+      errorMessage: 'hostname lookup timed out',
+      timestamp: '2026-08-20T12:00:00Z',
+    };
+    expect(getAlertDeliveryLogDiagnosis(attempt)).toEqual({
+      label: 'Connectivity failure',
+      step: getAlertDeliveryLogNextStep('connectivity', 'webhook'),
+    });
+    expect(getAlertDeliveryLogDiagnosis({ ...attempt, connectionIssue: 'refused' }).label).toBe(
+      'Connection refused',
+    );
+    expect(
+      getAlertDeliveryLogDiagnosis({
+        ...attempt,
+        type: 'apprise_resolved',
+        connectionIssue: 'timeout',
+      }).step,
+    ).toContain('Apprise targets');
+    expect(
+      getAlertDeliveryLogDiagnosis({
+        ...attempt,
+        type: 'email',
+        failureClass: 'unknown',
+        followUp: 'sent',
+      }).label,
+    ).toBe('Possible duplicate');
+    const lost = { ...attempt, connectionIssue: 'interrupted' as const };
+    expect(getAlertDeliveryLogDiagnosis(lost).label).toBe('No complete reply');
+    expect(getAlertDeliveryLogDiagnosis({ ...lost, followUp: 'sent' }).label).toBe(
+      'Possible duplicate',
+    );
+    expect(getAlertDeliveryLogDiagnosis({ ...lost, followUp: 'cancelled' }).label).toBe(
+      'No complete reply',
+    );
+  });
+
   it('labels every delivery outcome in plain language, not queue jargon', () => {
     expect(getAlertDeliveryLogOutcomeLabel('sent')).toBe('Sent');
     expect(getAlertDeliveryLogOutcomeLabel('retry')).toBe('Retrying');
@@ -462,9 +526,7 @@ describe('alert destinations delivery log copy', () => {
 
   it('distinguishes an unconfirmed attempt from a refusal and a later success', () => {
     expect(getAlertDeliveryLogFailureClassLabel('unknown')).toBe('Delivery unconfirmed');
-    expect(getAlertDeliveryLogFailureClassLabel('unknown', 'sent')).toBe(
-      'Earlier attempt unconfirmed',
-    );
+    expect(getAlertDeliveryLogFailureClassLabel('unknown', 'sent')).toBe('Possible duplicate');
     expect(getAlertDeliveryLogFailureClassLabel('rejected', 'sent')).toBe(
       'Rejected by destination',
     );
@@ -568,12 +630,13 @@ describe('alert destinations delivery log copy', () => {
     }
   });
 
-  it('names the retention window and the test-send caveat so absence is not read as failure', () => {
+  it('explains the retention window and why a retry can deliver a second copy', () => {
     expect(getAlertDestinationsDeliveryLogTitle()).toBe('Recent delivery activity');
     const description = getAlertDestinationsDeliveryLogDescription(7, 30);
     expect(description).toContain('completed attempts for 7 days');
     expect(description).toContain('stopped retries for 30 days');
-    expect(description).toContain('Test messages bypass the queue');
+    expect(description).toContain('A retry after a lost reply can send a second copy.');
+    expect(description).not.toContain('Test messages');
     expect(getAlertDestinationsDeliveryLogEmpty()).toContain('No alert deliveries were attempted');
     // An unreadable log must never present itself as an empty one.
     expect(getAlertDestinationsDeliveryLogUnavailable()).toContain(
@@ -601,6 +664,93 @@ describe('alert destinations delivery log copy', () => {
       expect(message).not.toContain('No alert deliveries');
       expect(message).not.toContain('not delivered');
     }
+  });
+
+  it('does not send people to their inbox for a failed recipient command', () => {
+    const attempt = {
+      failureClass: 'connectivity' as const,
+      connectionIssue: 'interrupted' as const,
+      emailRefusal: 'recipient' as const,
+    };
+    for (const type of ['email', 'email_resolved']) {
+      expect(getAlertDeliveryLogDiagnosis({ type, ...attempt })).toEqual({
+        label: 'Recipient refused',
+        step: 'Connection lost before delivery. Check the recipient list.',
+      });
+    }
+    for (const entry of [
+      { type: 'email', ...attempt, emailRefusal: undefined },
+      { type: 'webhook', ...attempt },
+    ]) {
+      expect(getAlertDeliveryLogDiagnosis(entry).step).toContain('Check for the message');
+    }
+  });
+
+  it('uses only a structured refusal from the submitted email test', () => {
+    const error = {
+      failureClass: 'rejected',
+      message: 'MAIL FROM failed',
+      emailRefusal: 'recipient',
+    };
+    const test = beginAlertDestinationTest('email');
+    test.edit();
+    expect(test.failed(error, 'Failed')).toMatchObject({
+      emailRefusal: 'recipient',
+      staleAfterEdit: true,
+    });
+    const partial = test.failed({ ...error, code: 'some_recipients_refused' }, 'Failed');
+    expect(partial?.someRecipientsRefused).toBe(true);
+    expect(partial?.emailRefusal).toBeUndefined();
+    const hook = beginAlertDestinationTest('webhook');
+    expect(hook.failed(error, 'Failed')?.emailRefusal).toBeUndefined();
+    expect(
+      getAlertDeliveryLogDiagnosis({
+        type: 'webhook',
+        failureClass: 'rejected',
+        emailRefusal: 'recipient',
+      }).step,
+    ).toContain('URL');
+  });
+
+  it('ignores recipient claims in the response text', () => {
+    const test = beginAlertDestinationTest('email');
+    const error = {
+      message: 'Other recipients were sent the message.',
+      failureClass: 'rejected',
+    };
+    expect(test.failed(error, 'Failed')?.someRecipientsRefused).toBeUndefined();
+    const partial = { ...error, code: 'some_recipients_refused' };
+    test.edit();
+    expect(test.failed(partial, 'Failed')).toMatchObject({
+      someRecipientsRefused: true,
+      staleAfterEdit: true,
+    });
+    expect(
+      test.failed({ ...partial, failureClass: 'unknown' }, 'Failed')?.someRecipientsRefused,
+    ).toBeUndefined();
+    const hook = beginAlertDestinationTest('webhook');
+    expect(hook.failed(partial, 'Failed')?.someRecipientsRefused).toBeUndefined();
+  });
+
+  it('keeps a recorded connection issue with the original test after an edit', () => {
+    const test = beginAlertDestinationTest('email');
+    const error = {
+      message: 'The request failed.',
+      failureClass: 'connectivity',
+      connectionIssue: 'refused',
+    };
+    test.edit();
+    expect(test.failed(error, 'Failed')).toMatchObject({
+      status: 'error',
+      staleAfterEdit: true,
+      connectionIssue: 'refused',
+    });
+    expect(
+      test.failed({ ...error, connectionIssue: 2 }, 'Failed')?.connectionIssue,
+    ).toBeUndefined();
+    expect(
+      test.failed({ ...error, failureClass: 'rejected' }, 'Failed')?.connectionIssue,
+    ).toBeUndefined();
   });
 
   it('applies a confirmed change during a test and preserves a pause reported during loading', () => {
@@ -869,6 +1019,23 @@ describe('alert destinations delivery paused copy', () => {
       savedSkipTlsVerify: false,
     };
     expect(getAlertDestinationsAppriseApiKeyIssue(base)).toBeNull();
+    const hint = 'Leave blank to keep the saved API key.';
+    expect(getAlertDestinationsAppriseApiKeyHint(base)).toBe(hint);
+    expect(getAlertDestinationsAppriseApiKeyHint({ ...base, enabled: false })).toBe(hint);
+    const changed = { ...base, enabled: false, serverUrl: 'https://other.example.com' };
+    expect(getAlertDestinationsAppriseApiKeyIssue(changed)).toBeNull();
+    expect(getAlertDestinationsAppriseApiKeyHint(changed)).toBeNull();
+    for (const patch of [
+      { mode: 'cli' as const },
+      { serverUrl: '' },
+      { serverUrl: 'apprise.internal:8000' },
+      { apiKey: 'new' },
+      { apiKey: '\n' },
+      { hasApiKey: false },
+      { skipTlsVerify: true },
+    ]) {
+      expect(getAlertDestinationsAppriseApiKeyHint({ ...base, ...patch })).toBeNull();
+    }
     // Same origin path change keeps the saved API key.
     expect(
       getAlertDestinationsAppriseApiKeyIssue({
@@ -887,6 +1054,13 @@ describe('alert destinations delivery paused copy', () => {
     expect(
       getAlertDestinationsAppriseApiKeyIssue({
         ...base,
+        skipTlsVerify: true,
+      }),
+    ).toBe('Turn off “Allow self-signed certificates” to keep the saved API key.');
+    expect(
+      getAlertDestinationsAppriseApiKeyIssue({
+        ...base,
+        serverUrl: 'https://apprise-other.internal:8000',
         skipTlsVerify: true,
       }),
     ).toBe(ALERT_DESTINATIONS_APPRISE_API_KEY_REENTRY_ERROR);

@@ -1724,6 +1724,15 @@ and real filesystem read failures without replacing saved state.
 `TestLoadConfigKnownImplicitTokenStates` retain source precedence, token-optional
 startup, enrolled restart, identity, TLS verification and command ceilings.
 
+### Turning off guest agent readings (29 December 2026)
+
+`PVEInstance.DisableGuestAgentReads` (`internal/config/config.go`,
+`internal/config/pve_instances.go`, `Pulse#2439`) is a plain boolean preference with no
+credential or network target. It only removes outbound guest agent requests. It does
+not alter authentication, authorization, TLS pinning or SSRF boundaries, and it is not
+a permission control: a command a user runs or approves is governed separately.
+Verified by `TestPVEInstanceDisableGuestAgentReadsCopyMergeAndPersistence`.
+
 ### Infrastructure credentials remain within the configured HTTP origin
 
 The shared `tlsutil.CreateHTTPClientWithTimeout` transport permits redirects
@@ -2839,6 +2848,25 @@ description of the Actions section in Alerts. The strings are fixed interface
 copy. They carry no resource name, command, approver or action output, and no
 new value is stored or sent.
 
+### Incident timeline filters
+
+The filter summary uses only translated event types and selection counts.
+Never pass a note, command, resource name or event body into its translations.
+Changing or resetting the selection filters the loaded events locally.
+See `alertOverviewPresentation.test.ts`, `IncidentEventFilters.test.tsx`
+and `i18n.test.ts`.
+
+### Alert snooze
+
+The localized explanation of what pauses is fixed text. The alert name
+and the local expiry remain separate from that translation. See the
+snooze checks in `i18n.test.ts`.
+
+Group acknowledgement uses the same catalog boundary. Only the size of
+the group and the two result counts enter the labels, never alert names,
+receiver messages or the key used to link the group. See the group
+and partial result checks in `i18n.test.ts`.
+
 ## Forbidden Paths
 
 Removing the helper's private network globally or for an unproved platform in order to reach pmxcfs is forbidden. Partial telemetry does not justify root/sudo fallback, caller-selected commands or paths, token exposure, wider socket families, or a healthy empty inventory after a failed list.
@@ -2966,6 +2994,13 @@ The former 64 MB audit cache held about 120 MB of resident memory once the audit
 database grew past it. `TestSQLiteLoggerUsesSharedPageCacheBound` and
 `TestSQLiteManagerUsesSharedPageCacheBound` pin the effective value, and
 `TestNoStoreSetsItsOwnPageCache` rejects any other `cache_size` in production code.
+
+`pkg/auth` role stores report why a role change was refused through
+`ErrRoleNotFound`, `ErrBuiltInRole` and `ErrRoleInheritsSelf` in
+`pkg/auth/rbac.go`, in both the file and SQLite managers, so a caller can
+separate an invalid request from a storage failure. Creating a role never
+replaces the permissions of a role that users already hold. Permission
+evaluation and stored roles are unchanged.
 
 14. Security posture presentation must never be computed from a payload the
     caller was not authorized to read. `/api/security/status` truncates its
@@ -3730,6 +3765,18 @@ may open token creation for the external-agent preset, but
 `/settings/security/api#pulse-mcp-setup` links must redirect to the canonical
 Pulse Intelligence Assistant setup route instead of placing Agent Integrations
 inside the API Access trust surface.
+
+Audit webhook delivery (`pkg/audit/webhook.go`) isolates destinations from each
+other. Every configured URL has its own bounded queue and its own workers, so a
+receiver that hangs or fails through its retries can neither delay nor drop the
+security events meant for a receiver that works. One dispatcher owns those
+queues: it opens one when a URL first has an event, closes it once the URL has
+left the configuration, and closes them all at shutdown, where the existing
+drain limit still applies. An event still queued for a removed URL is discarded,
+not sent. A full queue drops only that destination's event, and logs it with the
+URL redacted. Delivery stays best effort with no replay.
+`TestWebhookDeliveryHangingReceiverDoesNotHoldBackOthers` in
+`pkg/audit/webhook_delivery_test.go` pins this.
 
 A hostname is not command authority (#2681). The command server admits a session
 by token, tenant and agent ID, and two machines with one hostname each hold their

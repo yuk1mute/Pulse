@@ -505,6 +505,7 @@ func TestFormatRatio(t *testing.T) {
 		{2.5, "2x"},
 		{4.0, "3x"},
 		{6.0, "~6x"},
+		{16.0, "~16x"},
 	}
 
 	for _, tc := range testCases {
@@ -512,6 +513,33 @@ func TestFormatRatio(t *testing.T) {
 		if result != tc.expected {
 			t.Errorf("formatRatio(%f): expected %q, got %q", tc.ratio, tc.expected, result)
 		}
+	}
+}
+
+func TestResolveResourceIDAndHasBaseline(t *testing.T) {
+	store := NewStore(StoreConfig{MinSamples: 1})
+	now := time.Now()
+	if err := store.Learn("pve-lab:pve1:102", "container", "memory", []MetricPoint{{Value: 14, Timestamp: now}}); err != nil {
+		t.Fatalf("Learn failed: %v", err)
+	}
+	if err := store.Learn("canonical-only", "vm", "cpu", []MetricPoint{{Value: 10, Timestamp: now}}); err != nil {
+		t.Fatalf("Learn failed: %v", err)
+	}
+
+	if !store.HasBaseline("pve-lab:pve1:102") {
+		t.Fatal("expected HasBaseline to return true for learned source ID")
+	}
+	if store.HasBaseline("") || store.HasBaseline("missing") {
+		t.Fatal("expected HasBaseline to return false for empty/missing IDs")
+	}
+	if got := store.ResolveResourceID("pve-lab:pve1:102", "system-container-abc"); got != "pve-lab:pve1:102" {
+		t.Fatalf("ResolveResourceID(source, canonical) = %q, want source ID", got)
+	}
+	if got := store.ResolveResourceID("missing-source", "canonical-only"); got != "canonical-only" {
+		t.Fatalf("ResolveResourceID(missing, canonical) = %q, want canonical fallback", got)
+	}
+	if got := store.ResolveResourceID("", "missing"); got != "" {
+		t.Fatalf("ResolveResourceID(empty, missing) = %q, want empty", got)
 	}
 }
 
@@ -836,5 +864,42 @@ func TestFloatToStr(t *testing.T) {
 		if result != tc.expected {
 			t.Errorf("floatToStr(%f, %d): expected %q, got %q", tc.value, tc.precision, tc.expected, result)
 		}
+	}
+}
+
+func TestStore_LooksUpBaselinesByAnyKnownID(t *testing.T) {
+	store := NewStore(StoreConfig{MinSamples: 10})
+	points := make([]MetricPoint, 50)
+	for i := range points {
+		points[i] = MetricPoint{Value: 13 + float64(i%3), Timestamp: time.Now().Add(-time.Duration(i) * time.Minute)}
+	}
+	if err := store.Learn("pve:node1:102", "container", "memory", points); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := store.GetBaseline("system-container-abc", "memory"); ok {
+		t.Fatal("found a baseline for an ID nothing links to the learned one")
+	}
+
+	store.SetIDAliases(func(id string) []string {
+		if id == "system-container-abc" {
+			return []string{"", "pve:node1:102"}
+		}
+		return nil
+	})
+	if got := store.LearnedID("system-container-abc"); got != "pve:node1:102" {
+		t.Fatalf("LearnedID = %q", got)
+	}
+	if _, ok := store.GetBaseline("system-container-abc", "memory"); !ok {
+		t.Fatal("GetBaseline missed the baseline learned under the source ID")
+	}
+	if _, ok := store.GetResourceBaseline("system-container-abc"); !ok {
+		t.Fatal("GetResourceBaseline missed the baseline learned under the source ID")
+	}
+	if severity, _, _ := store.CheckAnomaly("system-container-abc", "memory", 67); severity != AnomalyCritical {
+		t.Fatalf("severity = %q, want critical", severity)
+	}
+	if _, ok := store.GetBaseline("other", "memory"); ok {
+		t.Fatal("found a baseline for an unrelated ID")
 	}
 }

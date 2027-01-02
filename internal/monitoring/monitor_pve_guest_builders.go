@@ -44,6 +44,7 @@ type vmBuildState struct {
 	networkInterfaces       []models.GuestNetworkInterface
 	nicConfig               []containerNetworkDetails // From VM configuration; applied after agent evidence is judged.
 	accelerators            []string                  // Hardware accelerators parsed from the same VM configuration read.
+	diskVolumes             []string                  // Volumes behind the virtual disks, from the same read.
 	osName                  string
 	osVersion               string
 	agentVersion            string
@@ -306,6 +307,8 @@ func (m *Monitor) buildVMFromClusterResource(
 	if res.Status == "running" && res.Type == "qemu" {
 		// First check if agent is enabled by getting VM status
 		status, err := client.GetVMStatus(ctx, res.Node, res.VMID)
+		instanceCfg := m.getInstanceConfig(instanceName)
+		guestAgentReadsOff := instanceCfg != nil && instanceCfg.DisableGuestAgentReads
 		if err != nil {
 			if state.diskTotal > 0 {
 				state.diskStatusReason = "no-status"
@@ -317,7 +320,16 @@ func (m *Monitor) buildVMFromClusterResource(
 				Int("vmid", res.VMID).
 				Msg("Could not get VM status to check guest agent availability")
 		} else if status != nil {
-			m.applyVMStatusDetails(ctx, instanceName, res, client, guestID, vmIDToHostAgent, status, recentGuestAgentEvidence, &state)
+			queryStatus := status
+			if guestAgentReadsOff {
+				// All filesystem, metadata and memory reads require a queryable
+				// agent. Keep the actual status for raw diagnostics.
+				withoutAgent := *status
+				withoutAgent.Agent = proxmox.VMAgentField{}
+				queryStatus = &withoutAgent
+			}
+			m.applyVMStatusDetails(ctx, instanceName, res, client, guestID, vmIDToHostAgent, queryStatus, recentGuestAgentEvidence, &state)
+			state.guestRaw.Agent = status.Agent.Value
 		} else {
 			if state.diskTotal > 0 {
 				state.diskStatusReason = "no-status"
@@ -348,8 +360,8 @@ func (m *Monitor) buildVMFromClusterResource(
 			res.Lock = state.detailedStatus.Lock
 		}
 		now := time.Now()
-		guestAgentAvailable := shouldQueryGuestAgent(state.detailedStatus, prevVM, now) ||
-			m.hasRecentGuestMetadataEvidence(instanceName, res.Node, res.VMID, now)
+		guestAgentAvailable := !guestAgentReadsOff && (shouldQueryGuestAgent(state.detailedStatus, prevVM, now) ||
+			m.hasRecentGuestMetadataEvidence(instanceName, res.Node, res.VMID, now))
 		if guestAgentAvailable && res.Lock == "" && state.detailedStatus == nil {
 			m.applyVMGuestAgentFSInfo(ctx, instanceName, res, client, &state)
 			guestIPs, guestIfaces, guestOSName, guestOSVersion, guestAgentVersion, metadataDeferred := m.fetchGuestAgentMetadata(
@@ -409,6 +421,12 @@ func (m *Monitor) buildVMFromClusterResource(
 			}
 		}
 
+		if guestAgentReadsOff {
+			// Keep lock handling above and linked Pulse Agent disks below.
+			state.guestAgentStatus, state.guestAgentExpected = "reads-off", false
+			state.diskStatusReason, state.diskUsage = guestAgentReadsOffReason, -1
+		}
+
 		var preferred bool
 		state.diskTotal, state.diskUsed, state.diskFree, state.diskUsage, state.individualDisks, state.diskStatusReason, preferred = preferLinkedHostAgentDiskInventory(
 			guestID,
@@ -465,6 +483,7 @@ func (m *Monitor) buildVMFromClusterResource(
 		state.nicConfig = m.runningVMNICConfig(ctx, client, instanceName, res.Node, res.VMID)
 	}
 	state.accelerators = m.cachedVMAccelerators(instanceName, res.Node, res.VMID)
+	state.diskVolumes = m.cachedVMDiskVolumes(instanceName, res.Node, res.VMID)
 
 	var snapshotNotes []string
 	if prevSnapshot != nil && (prevSnapshot.Raw.StatusMaxMem > 0 || prevSnapshot.Raw.ListingMaxMem > 0) {
@@ -621,6 +640,7 @@ func (m *Monitor) buildVMFromClusterResource(
 		AgentVersion:          state.agentVersion,
 		NetworkInterfaces:     applyVMNICConfig(state.networkInterfaces, state.nicConfig),
 		Accelerators:          state.accelerators,
+		DiskVolumes:           state.diskVolumes,
 		NetworkIn:             networkInValue,
 		NetworkOut:            networkOutValue,
 		DiskRead:              diskReadValue,

@@ -159,8 +159,8 @@ Pulse won't message you.
 On Machines, Docker and Proxmox, an amber dot beside a name means Patrol found
 something to review. The count covers the whole page, including rows hidden
 by filters. Clear the filters to find those rows. Open **Patrol** for details,
-or use the **Patrol** tab where the resource has one. The [Map](MAP.md) uses
-the same dot.
+or use the **Patrol** tab where the resource has one. On the [Map](MAP.md),
+the purple **Patrol finding** badge marks tiles that need review.
 
 A row without a dot can still have missing readings. **Patrol → Your instructions**
 shows the latest reading for each instruction, with problems first.
@@ -996,8 +996,17 @@ including IDs without a known vendor prefix, and binds them to the configured
 `Authorization` headers, uses the portable `max_tokens` request field, omits
 optional OpenAI stream extensions on custom endpoints, and does not send
 arbitrary custom HTTP headers (such as gateway-specific routing headers).
-Gateways that require extra request headers or use a non-OpenAI model-listing
-path or response format will fail model discovery and connection testing.
+Gateways that require extra request headers, or that answer the model-list
+request in another format, will fail model discovery and connection testing.
+
+Some gateways serve chat completions but have no model list, and answer that
+request with HTTP 404, 405 or 501. Enter the model ID yourself for these. Pulse
+then tests the connection by asking the selected model for a short reply of at
+most 256 tokens. Your provider may charge for it. The test runs when you choose
+it or check the Patrol model, and also when the provider settings page opens or
+is saved. These requests are not counted in Pulse's AI usage figures. In v6.12.0
+and earlier, the connection test fails for these gateways.
+
 OpenCode is the exception: Pulse sends `opencode.ai` the session ID that its Go
 plan needs, which is a random value. If an endpoint explicitly supports only
 buffered completions, Pulse validates the complete response before projecting
@@ -1008,6 +1017,13 @@ Ollama `keep_alive` is an optional provider setting. Blank is the default and
 means Pulse omits the field so the Ollama server's own policy applies; explicit
 duration, seconds, `-1`, and `0` values persist across restart and apply to both
 streaming and non-streaming requests.
+
+Patrol asks Ollama for a 32,768-token context (`num_ctx`), because its tools and
+your infrastructure data do not fit in less. A larger context uses more memory.
+If the model no longer fits on your GPU, Ollama runs part of it on the CPU and
+Patrol gets slower. Run **Check Patrol model** to see whether it still keeps up,
+or choose a smaller model or quantisation. Published releases through
+v6.12.0 ask for 16,384 at most.
 
 In **Settings → Pulse Intelligence → Provider & Models**, you configure the **Shared Default Model** (`model`). To override the model Patrol uses, set **Patrol model** (`patrol_model`) under **Settings → Pulse Intelligence → Patrol → AI model**. Web settings no longer expose a `chat_model` override because the in-app Assistant chat window is retired. A previously saved `chat_model` is still read as a compatibility fallback for legacy Pulse Mobile chat (until 31 March 2027) and for server-side narration or analysis when `patrol_model` is unset, and `auto_fix_model` is retained as a compatibility settings key.
 

@@ -26,36 +26,119 @@ const resumedMethod = "resumed"
 // alertHoldRecheck is how often the queue asks whether a hold has ended.
 const alertHoldRecheck = time.Minute
 
-// withAlertHold adds the alert owner's holds to the quiet-hours rule. It asks
-// about each alert now, while no queue lock is held, so the result can run under
-// one. A row that was tried before is only held as a firing: a recovery that
-// left once must not wait for a window that began later.
-func (nq *NotificationQueue) withAlertHold(notif *QueuedNotification, policy func(*alerts.Alert, time.Time) *time.Time) func(*alerts.Alert, time.Time) *time.Time {
+// Check the alert owner's holds before taking the queue or delivery locks.
+// A recovery that left once must not wait for a window that began later.
+func (nq *NotificationQueue) withAlertHold(notif *QueuedNotification, snapshot *quietHoursSnapshot) {
 	nq.mu.RLock()
 	hold := nq.alertHold
 	nq.mu.RUnlock()
 	_, event := normalizeQueueType(notif.Type)
 	if hold == nil || notif.ProviderAcceptedAt != nil || (event == eventResolved && notif.Attempts > 0) {
-		return policy
+		return
 	}
-	held := make(map[pendingFiringOccurrence]bool)
 	for _, alert := range notif.Alerts {
-		if key, known := pendingFiringKey(alert); known && hold(alert, event == eventResolved) {
-			held[key] = true
+		key, known := pendingFiringKey(alert)
+		if !known {
+			continue
+		}
+		if state := hold(alert, event == eventResolved); state.Held {
+			if snapshot.holds == nil {
+				snapshot.holds = make(map[pendingFiringOccurrence]alerts.NotificationHold)
+			}
+			snapshot.holds[key] = state
 		}
 	}
-	if len(held) == 0 {
-		return policy
+}
+
+// A fresh reading, Resume or a change of deadline can rearm a held
+// row before the timer runs out. The processor checks on its usual
+// tick without starting goroutines or acquiring alert locks.
+type holdWatch struct {
+	deadline int64
+	signals  []<-chan struct{}
+}
+
+func (nq *NotificationQueue) watchHoldsLocked(id string, deadline time.Time, signals []<-chan struct{}) {
+	if len(signals) == 0 {
+		delete(nq.holdWatches, id)
+		return
 	}
-	return func(alert *alerts.Alert, now time.Time) *time.Time {
-		if key, known := pendingFiringKey(alert); known && held[key] {
-			recheck := now.Add(alertHoldRecheck)
-			return &recheck
+	if nq.holdWatches == nil {
+		nq.holdWatches = make(map[string]holdWatch)
+	}
+	nq.holdWatches[id] = holdWatch{deadline: deadline.Unix(), signals: signals}
+}
+
+func (nq *NotificationQueue) recheckChangedHolds(now time.Time) {
+	nq.mu.Lock()
+	defer nq.mu.Unlock()
+	var ready []string
+	for id, watch := range nq.holdWatches {
+		if watch.deadline <= now.Unix() {
+			delete(nq.holdWatches, id)
+			continue
 		}
-		if policy == nil {
-			return nil
+		for _, changed := range watch.signals {
+			select {
+			case <-changed:
+				ready = append(ready, id)
+			default:
+				continue
+			}
+			break
 		}
-		return policy(alert, now)
+	}
+	if len(ready) == 0 {
+		return
+	}
+	// One change can affect a whole group across many destinations.
+	// Save the changes together, keeping failed rows for the next tick.
+	tx, err := nq.db.Begin()
+	if err != nil {
+		log.Error().Err(err).Msg("Could not start rechecking held notifications")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	saved := ready[:0]
+	for _, id := range ready {
+		// Cancellation, a retry or a new deadline may own the row now.
+		// Making it due only requests another full policy check.
+		if _, err := tx.Exec(`UPDATE notification_queue SET next_retry_at = ?
+  WHERE id = ? AND status = 'pending' AND method = ? AND next_retry_at = ?`,
+			now.Unix(), id, quietHoursReplayMethod, nq.holdWatches[id].deadline); err != nil {
+			log.Error().Err(err).Msg("Failed to recheck a held notification")
+			continue
+		}
+		saved = append(saved, id)
+	}
+	if err := tx.Commit(); err != nil {
+		log.Error().Err(err).Msg("Could not save held notification checks")
+		return
+	}
+	for _, id := range saved {
+		delete(nq.holdWatches, id)
+	}
+}
+
+// A second restart drops any in-memory watches while their timer is
+// still pending. Recheck untouched quiet firings once the owner and the
+// live schedule are both present. Retries and grouping keep their clocks.
+func (nq *NotificationQueue) restoreHoldWatches() {
+	nq.mu.Lock()
+	defer nq.mu.Unlock()
+	if nq.alertHold == nil || nq.quietHoursPolicy == nil {
+		return
+	}
+	now := nq.currentTime()
+	// A watch can wait for at most one hold interval, rounded
+	// up to whole seconds for storage. Leave longer quiet periods alone.
+	latest := queueDeadline(now.Add(alertHoldRecheck))
+	if _, err := nq.db.Exec(`UPDATE notification_queue SET next_retry_at = ?
+  WHERE status = 'pending' AND method = ? AND next_retry_at > ? AND next_retry_at <= ?
+    AND attempts = 0
+    AND last_attempt IS NULL AND COALESCE(last_error, '') = '' AND type NOT LIKE '%' || ?`,
+		now.Unix(), quietHoursReplayMethod, now.Unix(), latest.Unix(), queueTypeSuffixResolved); err != nil {
+		log.Error().Err(err).Msg("Could not restore held notification checks")
 	}
 }
 
@@ -116,6 +199,7 @@ func (nq *NotificationQueue) untriedFirings() (map[pendingFiringOccurrence]struc
 }
 
 type quietHoursSnapshot struct {
+	holds    map[pendingFiringOccurrence]alerts.NotificationHold
 	policy   func(*alerts.Alert, time.Time) *time.Time
 	revision uint64
 }
@@ -159,7 +243,7 @@ func (nq *NotificationQueue) recheckHeld() error {
 }
 
 func (nq *NotificationQueue) wakeHeldLocked() error {
-	now := time.Now()
+	now := nq.currentTime()
 	rows, err := nq.db.Query(`SELECT id, COALESCE(method, ''), alerts FROM notification_queue
   WHERE status = 'pending' AND next_retry_at > ? AND attempts = 0 AND COALESCE(last_error, '') = ''
      OR status = 'pending' AND next_retry_at > ? AND method = ?`, now.Unix(), now.Unix(), quietHoursReplayMethod)
@@ -219,14 +303,11 @@ func (nq *NotificationQueue) prepareQuietHoursDelivery(
 		nq.wake()
 		return false, nil
 	}
-	now := time.Now()
-	if nq.now != nil {
-		now = nq.now()
-	}
+	now := nq.currentTime()
 	current, err := nq.scanNotification(nq.db.QueryRow(`
   SELECT id, type, method, status, alerts, config, attempts, max_attempts,
          last_attempt, last_error, created_at, next_retry_at, completed_at,
-         payload_bytes, operational_links, receipt_epoch
+         payload_bytes, operational_links, receipt_epoch, email_recipients
   FROM notification_queue WHERE id = ? AND status = 'pending'`, notif.ID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -247,10 +328,30 @@ func (nq *NotificationQueue) prepareQuietHoursDelivery(
 	if current.NextRetryAt != nil && current.NextRetryAt.After(now) {
 		return false, nil
 	}
+	delete(nq.holdWatches, current.ID)
 	var ready, held []*alerts.Alert
 	var replayAt *time.Time
+	var changes []<-chan struct{}
 	for _, alert := range current.Alerts {
-		at := snapshot.policy(alert, now)
+		var at *time.Time
+		key, known := pendingFiringKey(alert)
+		if hold, heldNow := snapshot.holds[key]; known && heldNow {
+			recheck := now.Add(alertHoldRecheck)
+			if !hold.CheckBy.IsZero() && hold.CheckBy.Before(recheck) {
+				if !hold.CheckBy.After(now) {
+					// The deadline elapsed while the worker checked the alert.
+					nq.wake()
+					return false, nil
+				}
+				recheck = hold.CheckBy
+			}
+			if hold.Changed != nil {
+				changes = append(changes, hold.Changed)
+			}
+			at = &recheck
+		} else if snapshot.policy != nil {
+			at = snapshot.policy(alert, now)
+		}
 		if at == nil || !at.After(now) {
 			ready = append(ready, alert)
 			continue
@@ -265,12 +366,7 @@ func (nq *NotificationQueue) prepareQuietHoursDelivery(
 		*notif = *current
 		return true, nil
 	}
-	// The queue stores second precision. Never round a policy deadline down
-	// into a provider send (or a busy retry loop) before it becomes eligible.
-	deadline := replayAt.Truncate(time.Second)
-	if deadline.Before(*replayAt) {
-		deadline = deadline.Add(time.Second)
-	}
+	deadline := queueDeadline(*replayAt)
 	// A recovery group has reached its admitted grouping deadline. It must not
 	// reopen that window and absorb later recoveries while quiet-held. The mark
 	// also tells dropSupersededRecoveries and recheckHeld that this one waited.
@@ -281,6 +377,7 @@ func (nq *NotificationQueue) prepareQuietHoursDelivery(
 		if err != nil {
 			return false, fmt.Errorf("postpone quiet-hours notification: %w", err)
 		}
+		nq.watchHoldsLocked(current.ID, deadline, changes)
 		current.NextRetryAt = &deadline
 		current.Method = method
 		*notif = *current
@@ -324,9 +421,9 @@ func (nq *NotificationQueue) prepareQuietHoursDelivery(
 	_, err = tx.Exec(`INSERT INTO notification_queue
   (id, type, method, status, alerts, operational_links, config, attempts,
    max_attempts, last_attempt, last_error, created_at, next_retry_at,
-	   completed_at, payload_bytes, receipt_epoch)
+	   completed_at, payload_bytes, receipt_epoch, email_recipients)
   SELECT ?, type, method, status, ?, ?, config, attempts, max_attempts,
-	       last_attempt, last_error, created_at, NULL, completed_at, payload_bytes, receipt_epoch
+	       last_attempt, last_error, created_at, NULL, completed_at, payload_bytes, receipt_epoch, email_recipients
   FROM notification_queue WHERE id = ? AND status = 'pending'`, childID, string(readyJSON), string(readyLinksJSON), current.ID)
 	if err != nil {
 		return false, fmt.Errorf("persist ready quiet-hours partition: %w", err)
@@ -340,8 +437,12 @@ func (nq *NotificationQueue) prepareQuietHoursDelivery(
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit quiet-hours partition: %w", err)
 	}
+	nq.watchHoldsLocked(current.ID, deadline, changes)
 	if flight, owned := nq.processingNotifications[current.ID]; owned {
+		delete(nq.processingNotifications, current.ID)
 		nq.processingNotifications[childID] = flight
+		flight.id = childID
+		flight.alerts = ready
 	}
 	current.ID = childID
 	current.Alerts = ready
@@ -431,7 +532,7 @@ func (nq *NotificationQueue) waitingFiringsLocked(notif *QueuedNotification, rea
   WHERE type = ? AND config = ? AND receipt_epoch IS ? AND status = 'pending'
    AND attempts = 0 AND last_attempt IS NULL AND next_retry_at > ?
    AND COALESCE(last_error, '') = ?`,
-		notif.Type, string(notif.Config), notif.ReceiptEpoch, time.Now().Unix(),
+		notif.Type, string(notif.Config), notif.ReceiptEpoch, nq.currentTime().Unix(),
 		reason)
 	if err != nil {
 		return nil, fmt.Errorf("read held notifications: %w", err)
@@ -465,11 +566,20 @@ func (nq *NotificationQueue) dropSupersededRecoveries(notif *QueuedNotification)
 	}
 	nq.mu.Lock()
 	defer nq.mu.Unlock()
+	destination := flightDestination(notif.Type, notif.Config)
 	reason := "The same alert fired again before this recovery was sent"
 	kept := make([]*alerts.Alert, 0, len(notif.Alerts))
 	for _, alert := range notif.Alerts {
 		if alert != nil && !alert.StartTime.IsZero() {
-			repeated, err := nq.laterRecoveryWaitsLocked(notif, alert)
+			accepted, err := nq.recoveryAcceptedLocked(alert, destination, *notif.ReceiptEpoch)
+			if err != nil {
+				return false, fmt.Errorf("check accepted recovery: %w", err)
+			}
+			if accepted {
+				reason = "The destination already accepted this recovery"
+				continue
+			}
+			repeated, err := nq.laterRecoveryWaitsLocked(notif, alert, destination)
 			if err != nil {
 				return false, fmt.Errorf("read later recoveries: %w", err)
 			}
@@ -504,26 +614,61 @@ func (nq *NotificationQueue) dropSupersededRecoveries(notif *QueuedNotification)
 		return false, fmt.Errorf("drop outdated recovery: %w", err)
 	}
 	notif.Alerts = kept
+	if flight := nq.processingNotifications[notif.ID]; flight != nil {
+		flight.alerts = kept
+	}
 	return true, nil
+}
+
+// Two clears can pass the receipt check before either begins delivery.
+// Trust only an accepted event for this occurrence and destination. A later
+// firing opens it again, including a direct delivery with no audit row.
+// Both forms of delivery use the same durable success order.
+func (nq *NotificationQueue) recoveryAcceptedLocked(alert *alerts.Alert, destination, epoch string) (bool, error) {
+	var event string
+	var consumed bool
+	err := nq.db.QueryRow(`SELECT f.event, f.consumed FROM notification_delivery_facts f
+ WHERE f.destination_key = ? AND f.delivery_epoch = ? AND f.alert_id = ? AND f.alert_start_nanos = ?
+ AND NOT EXISTS (SELECT 1 FROM notification_delivery_receipts r
+   WHERE r.destination_key = f.destination_key AND r.delivery_epoch = f.delivery_epoch
+     AND r.alert_id = f.alert_id AND r.alert_start_nanos = f.alert_start_nanos
+     AND r.success_order > f.audit_id)
+ ORDER BY f.audit_id DESC LIMIT 1`, destination, epoch, alert.ID, alert.StartTime.UnixNano()).Scan(&event, &consumed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return event == string(eventResolved) || consumed, err
 }
 
 // laterRecoveryWaitsLocked reports whether a later message for the same
 // destination will also say that this occurrence is resolved.
-func (nq *NotificationQueue) laterRecoveryWaitsLocked(notif *QueuedNotification, alert *alerts.Alert) (bool, error) {
-	rows, err := nq.db.Query(`SELECT alerts FROM notification_queue
-  WHERE type = ? AND config = ? AND receipt_epoch = ? AND status = 'pending'
-    AND rowid > (SELECT rowid FROM notification_queue WHERE id = ?)`, notif.Type, string(notif.Config), *notif.ReceiptEpoch, notif.ID)
+func (nq *NotificationQueue) laterRecoveryWaitsLocked(notif *QueuedNotification, alert *alerts.Alert, destination string) (bool, error) {
+	// Use the same encoding as enqueue to skip unrelated groups before
+	// decoding. The exact occurrence and receiver checks below decide.
+	id, err := json.Marshal(alert.ID)
+	if err != nil {
+		return false, err
+	}
+	rows, err := nq.db.Query(`SELECT alerts, config FROM notification_queue
+  WHERE type = ? AND receipt_epoch = ? AND status = 'pending'
+    AND rowid > (SELECT rowid FROM notification_queue WHERE id = ?)
+    AND instr(alerts, ?) > 0`, notif.Type, *notif.ReceiptEpoch, notif.ID, string(id))
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		var raw, config []byte
+		if err := rows.Scan(&raw, &config); err != nil {
 			return false, err
 		}
+		// Current and retained settings can encode defaults differently.
+		// Compare the same destination the receipt belongs to.
+		if flightDestination(notif.Type, config) != destination {
+			continue
+		}
 		var batch []*alerts.Alert
-		if json.Unmarshal([]byte(raw), &batch) != nil {
+		if json.Unmarshal(raw, &batch) != nil {
 			continue
 		}
 		for _, later := range batch {

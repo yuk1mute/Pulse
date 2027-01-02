@@ -512,6 +512,20 @@ describe('kubernetesPageModel', () => {
       ).toEqual({ variant: 'danger', label: 'NotReady' });
     });
 
+    it.each(['online', 'warning'] as const)(
+      'says a node is NotReady when its own agent keeps the machine %s',
+      (status) => {
+        const node = makeResource({
+          id: 'not-ready-with-agent',
+          type: 'agent',
+          status,
+          kubernetes: { nodeName: 'worker-3', ready: false, unschedulable: true },
+        });
+        expect(mapKubernetesNodeStatus(node)).toEqual({ variant: 'danger', label: 'NotReady' });
+        expect(getKubernetesNodesNeedingAttention({ nodes: [node] } as never)).toEqual([node]);
+      },
+    );
+
     it('returns danger when ready is false even if status reports online', () => {
       expect(
         mapKubernetesNodeStatus(
@@ -1074,6 +1088,19 @@ describe('kubernetesPageModel', () => {
       expect(filterKubernetesResources(warningRows, '', 'offline')).toEqual([]);
     });
 
+    it('filters nodes by the status their row shows when an agent keeps them online', () => {
+      const nodes = [
+        { id: 'not-ready', kubernetes: { nodeName: 'not-ready', ready: false } },
+        { id: 'cordoned', kubernetes: { nodeName: 'cordoned', ready: true, unschedulable: true } },
+        { id: 'ready', kubernetes: { nodeName: 'ready', ready: true } },
+      ].map((node) => makeResource({ ...node, type: 'agent', status: 'online' }));
+      const ids = (status: 'online' | 'degraded' | 'offline') =>
+        filterKubernetesResources(nodes, '', status).map((r) => r.id);
+      expect(ids('offline')).toEqual(['not-ready']);
+      expect(ids('degraded')).toEqual(['not-ready', 'cordoned']);
+      expect(ids('online')).toEqual(['ready']);
+    });
+
     it('lists every workload the attention count includes', () => {
       const workloads: Resource[] = [
         makeResource({
@@ -1198,6 +1225,29 @@ describe('kubernetesPageModel', () => {
       expect(rows).toHaveLength(1);
       expect(rows[0].id).toBe('node-worker:incident:rollup');
       expect(rows[0].summary).toBe('Disk pressure');
+    });
+
+    it('leaves a node that is not ready to the nodes that need attention', () => {
+      const model = buildKubernetesPageModel([
+        makeResource({
+          id: 'node-down',
+          type: 'k8s-node',
+          status: 'offline',
+          incidentSeverity: 'warning',
+          incidentSummary: "Kubernetes says node worker-2 isn't ready",
+          incidents: [
+            {
+              code: 'kubernetes_node_not_ready',
+              severity: 'warning',
+              summary: "Kubernetes says node worker-2 isn't ready",
+            },
+          ],
+        }),
+      ]);
+      expect(model.incidents).toEqual([]);
+      expect(getKubernetesNodesNeedingAttention(model, {}, true).map((n) => n.id)).toEqual([
+        'node-down',
+      ]);
     });
 
     it('surfaces incidents on the page model output', () => {

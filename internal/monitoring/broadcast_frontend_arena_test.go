@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,7 +39,9 @@ func TestBroadcastDirectJSONEncodersMatchStdlib(t *testing.T) {
 	for i, sc := range statusCases {
 		var got json.RawMessage
 		arena.encodeSourceStatus(&got, sc)
-		want := stdlibEncodeCompact(t, sc)
+		// Go releases spell the replacement for invalid UTF-8 as either the
+		// escape or the character. Both decode to the same value.
+		want := strings.ReplaceAll(stdlibEncodeCompact(t, sc), "\uFFFD", `\ufffd`)
 		if string(got) != want {
 			t.Fatalf("SourceStatus[%d] mismatch:\ngot:  %s\nwant: %s", i, got, want)
 		}
@@ -325,7 +328,7 @@ func TestBroadcastExtendedEncodersAndTargetsParity(t *testing.T) {
 			resourceType: "k8s-node",
 			platformID:   "k8s-1",
 			resource: unifiedresources.Resource{
-				Kubernetes: &unifiedresources.K8sData{ClusterID: "c1", Ready: true, Roles: []string{"worker"}},
+				Kubernetes: &unifiedresources.K8sData{ClusterID: "c1", Ready: new(true), Roles: []string{"worker"}},
 			},
 		},
 		{

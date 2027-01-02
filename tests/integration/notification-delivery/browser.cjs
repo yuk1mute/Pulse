@@ -1,11 +1,74 @@
 const fs = require('fs');
 const assert = require('node:assert/strict');
 
+// Read the HTML that passed through SMTP, with scripting and requests disabled.
+// Checking only the page width misses text clipped inside an email container.
+async function checkEmailBodies(browser, messages, sizes, scenario) {
+  assert.equal(messages.length, 2, 'expected an alert email and its recovery');
+  const context = await browser.newContext({ javaScriptEnabled: false });
+  try {
+    await context.route('**/*', (route) => route.abort());
+    const reader = await context.newPage();
+    for (const [index, html] of messages.entries()) {
+      await reader.setContent(html);
+      const contents = await reader.locator('body').innerText();
+      const expected = scenario === 'group' ? 4 : 1;
+      const reading = index === 0 ? '96.0%' : '12.0%';
+      assert.equal(contents.split(reading).length - 1, expected);
+      assert.equal(contents.split('CPU').length - 1, expected);
+      assert.equal(contents.split('80%').length - 1, expected);
+      if (scenario === 'awkward') {
+        assert.match(contents, /Contact <Ops> & confirm/);
+      }
+      if (index === 1) {
+        const links = reader.locator('a[href*="/alerts/history?alert="]');
+        assert.match(contents, /Resolved/);
+        assert.equal(await links.count(), expected);
+        for (const link of await links.all()) {
+          const href = new URL(await link.getAttribute('href'));
+          const resource = (await link.innerText()).split(' ')[0];
+          const id = scenario === 'group' ? resource.slice(0, 'batch-000'.length) : resource;
+          assert.equal(href.searchParams.get('alert'), 'agent:' + id + '::metric-threshold:cpu');
+        }
+        assert.doesNotMatch(contents, /https?:\/\//);
+      }
+      if (index === 0 && (await reader.locator('.alerts-table').count())) {
+        assert.match(contents, /Alert at 80%/);
+      }
+      for (const [width, height] of [...sizes, [601, 900]]) {
+        await reader.setViewportSize({ width, height });
+        const clipped = await reader.evaluate(() =>
+          [document.documentElement, ...document.body.querySelectorAll('*')]
+            .filter((el) => el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1)
+            .map((el) => el.className || el.tagName),
+        );
+        assert.deepEqual(clipped, [], 'email ' + (index + 1) + ' clipped at ' + width + 'px');
+        // A long resource can leave the other columns a letter wide
+        // without overflowing. Measure the rendered words and readings.
+        const table = reader.locator('.alerts-table');
+        const labels = table.locator('th, td:nth-child(2) div, td:nth-child(3) div');
+        const split = await labels.evaluateAll((cells) =>
+          cells
+            .filter((cell) => {
+              const range = document.createRange();
+              range.selectNodeContents(cell);
+              return range.getClientRects().length > 1;
+            })
+            .map((cell) => cell.innerText),
+        );
+        assert.deepEqual(split, [], 'grouped email split a label or reading at ' + width + 'px');
+      }
+    }
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const { chromium } = require('playwright');
   const [dir, label, mode] = process.argv.slice(2);
   const scenario = require('node:path').basename(dir);
-  const [url, user, password] = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const [url, user, password, emailBodies] = JSON.parse(fs.readFileSync(0, 'utf8'));
   const evidence = {};
   const browser = await chromium.launch({
     headless: true,
@@ -87,6 +150,19 @@ async function main() {
     assert(!(await diagnostics.allInnerTexts()).join(' ').includes('fixture-only'));
     if (stage === 'overview') assert(!text.includes('fixture-only'));
   };
+  // The list clips ink beyond its scrollport, including keyboard focus rings.
+  async function focusInActivity(control, ring) {
+    await control.focus();
+    const space = await control.evaluate((el) => {
+      if (document.activeElement !== el) return -1;
+      const list = el.closest('ul');
+      const left = list.getBoundingClientRect().left + list.clientLeft;
+      const rect = el.getBoundingClientRect();
+      return Math.min(rect.left - left, left + list.clientWidth - rect.right);
+    });
+    assert(space >= ring, 'activity list clipped the focus ring');
+  }
+
   async function checkFirstFix(step) {
     const readable = await step.evaluate((el) => {
       const rect = el.getBoundingClientRect();
@@ -189,6 +265,44 @@ async function main() {
     [375, 812],
     [320, 740],
   ];
+  async function checkRestartAttempts() {
+    const filter = activity.getByRole('combobox', {
+      name: 'Filter delivery attempts by destination',
+    });
+    const list = activity.locator('ul[tabindex="0"]');
+    const rows = list.locator('li');
+    const first = rows.filter({ hasText: 'restart-target', hasNotText: 'Resolved' });
+    const slack = first.filter({ hasText: 'Local slack' });
+    const check = async (filtered) =>
+      checkRestartRows(await rows.allInnerTexts(), scenario, filtered);
+    for (const [width, height] of overviewSizes) {
+      await page.setViewportSize({ width, height });
+      await list.focus();
+      await record('attempts', slack);
+      await check(false);
+      await filter.hover();
+      await filter.focus();
+      await filter.press('Escape');
+      await filter.selectOption({ label: 'Local slack (3)' });
+      await record('attempts-filtered', slack);
+      await check(true);
+      const refresh = activity.getByRole('button', { name: 'Refresh delivery status' });
+      const reply = page.waitForResponse(
+        (res) => new URL(res.url()).pathname === '/api/notifications/delivery-log' && res.ok(),
+      );
+      await refresh.press('Enter');
+      await reply;
+      await activity.locator('[aria-label="Refresh delivery status"][aria-busy=false]').waitFor();
+      await check(true);
+      await filter.selectOption('');
+      await check(false);
+    }
+    await page.reload();
+    await slack.waitFor();
+    await check(false);
+    await record('attempts-reloaded', slack);
+    await page.setViewportSize({ width: 1366, height: 900 });
+  }
   async function mixedWarning(stage, checks) {
     await health.waitFor();
     const lead = health.getByText(/1 delivery failed/);
@@ -210,6 +324,7 @@ async function main() {
     );
   }
   try {
+    if (emailBodies) await checkEmailBodies(browser, emailBodies, overviewSizes, scenario);
     await page.goto('/login');
     await page.locator('[name=username]').fill(user);
     await page.locator('[name=password]').fill(password);
@@ -221,6 +336,7 @@ async function main() {
     assert(result.ok(), 'login ' + result.status());
     await page.waitForURL((u) => !u.pathname.includes('login'));
     await open();
+    if (label === 'restarted') await checkRestartAttempts();
     const full = mode === 'detail';
     const checks = require('./operator.cjs')({ page, activity, record, label, url, open });
     if (label === 'try-saved') {
@@ -321,13 +437,34 @@ async function main() {
       }
       const batch = activity.locator('li button[aria-expanded]').first();
       if (await batch.count()) {
-        await batch.focus();
+        await focusInActivity(batch, 2);
+        if (scenario === 'long') {
+          const compact = await batch.evaluate(
+            (el) => el.clientHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight)),
+          );
+          assert(compact, 'a group name pushed the delivery details down');
+        }
         await batch.press('Enter');
         await record('group', batch);
+        if (scenario === 'long') {
+          const members = await batch.evaluate((el) => {
+            const panel = document.getElementById(el.getAttribute('aria-controls'));
+            return [...panel.children].map((child) => child.textContent);
+          });
+          const count = batch.getByText(`+${members.length - 1} more`, { exact: true });
+          assert(await count.isVisible(), 'missing group size');
+          assert(
+            await count.evaluate((el) => el.scrollWidth <= el.clientWidth),
+            'clipped group size',
+          );
+          assert((await batch.textContent()).includes(members[0]), 'first member missing');
+        }
         await batch.press('Space');
       }
       if (full) {
         if (label === 'causes') await checks.inspect();
+        const details = activity.locator('li summary').first();
+        if (await details.count()) await focusInActivity(details, 2);
         const jump = activity.getByTestId('delivery-log-jump-destination');
         for (const target of ['Local generic', 'Email', 'Apprise']) {
           const dest = jump
@@ -335,7 +472,7 @@ async function main() {
             .first();
           if (target === 'Apprise' && label === 'apprise-failure') await dest.waitFor();
           if (await dest.count()) {
-            await dest.focus();
+            await focusInActivity(dest, 3);
             await dest.press('Enter');
             if (target === 'Apprise') {
               await page.waitForFunction(
@@ -480,8 +617,8 @@ function checkReadback(stage, rows, steps, label, scenario) {
         401: 'Authentication failure',
         403: 'Authentication failure',
         429: 'Rate limited',
-        dns: 'Connectivity failure',
-        timeout: 'Connectivity failure',
+        dns: 'Name lookup failed',
+        timeout: 'Timed out',
         tls: 'TLS failure',
       };
       assert(
@@ -509,10 +646,7 @@ function checkReadback(stage, rows, steps, label, scenario) {
   assert(rows.length > 0, 'missing failed attempts');
   if (label === 'apprise-failure') {
     assert.match(text, /^Retrying\nApprise\n/m);
-    assert.match(
-      text,
-      scenario === 'apprise-cli' ? /Connectivity failure/ : /Destination server error/,
-    );
+    assert.match(text, scenario === 'apprise-cli' ? /Timed out/ : /Destination server error/);
   }
   if (label === 'apprise-repaired') {
     assert.match(text, /^Sent later\nApprise\n/m);
@@ -524,13 +658,32 @@ function checkReadback(stage, rows, steps, label, scenario) {
     const email = rows.find((row) => row.includes('\nEmail\n'));
     assert(email, 'missing unconfirmed email');
     if (email.startsWith('Sent later\n')) {
-      assert.match(email, /Earlier attempt unconfirmed/);
+      assert.match(email, /Possible duplicate/);
       assert.doesNotMatch(email, /Check the inbox/);
     } else {
       assert.match(email, /^Retrying\n/);
       assert.match(email, /Delivery unconfirmed\nCheck the inbox before retrying\./);
     }
   }
+  if (['truncated', 'close-before-accept', 'lost-ack'].includes(scenario)) {
+    const http = rows.filter((row) => !row.includes('\nEmail\n'));
+    if (scenario === 'truncated') {
+      assert.deepEqual(
+        http.map((row) => row.split('\n')[1]).sort(),
+        ['Apprise', 'Local discord', 'Local generic'],
+        'only destinations without a complete receipt need attention',
+      );
+    } else {
+      assert.equal(http.length, 8);
+    }
+    for (const row of http) {
+      assert.match(
+        row,
+        row.startsWith('Sent later\n') ? /Possible duplicate/ : /No complete reply/,
+      );
+    }
+  }
+  const shown = new Set();
   for (const [index, row] of rows.entries()) {
     assert.match(row, /\n(Local \w+|Email|Apprise)\n/, 'unidentified destination');
     if (/^(Sent later|Cancelled later|Earlier attempt|Retry queued)\n/.test(row)) {
@@ -538,17 +691,25 @@ function checkReadback(stage, rows, steps, label, scenario) {
     } else {
       const step = steps[index];
       assert(step?.text, 'missing first step');
-      const repeats = steps[index - 1]?.text === step.text;
-      assert.equal(
-        step.insideDetails,
-        repeats,
-        'only identical adjacent advice belongs in details',
-      );
+      const repeats = shown.has(step.text);
+      shown.add(step.text);
+      assert.equal(step.insideDetails, repeats, 'only repeated advice belongs in details');
       if (!repeats) assert(row.includes(step.text), 'the first correction must be visible');
-      assert.match(step.text, /Check |Wait for /, 'missing first step');
+      assert.match(
+        step.text,
+        /Check |Wait for |Send a test email|Use a From address/,
+        'missing first step',
+      );
       assert.match(row, /Open settings/, 'missing settings link');
       const apprise = /\nApprise\n/.test(row);
       const guidance = [
+        ['Name lookup failed', /hostname and DNS/],
+        ['Connection refused', /service is running on the configured port/],
+        [
+          'Timed out',
+          apprise ? /Check for the message.*Apprise targets and timeout/ : /how quickly.*responds/,
+        ],
+        ['No complete reply', /Check for the message before retrying/],
         ['Authentication failure', /login, token and permissions/],
         [
           'Connectivity failure',
@@ -559,6 +720,12 @@ function checkReadback(stage, rows, steps, label, scenario) {
         ['TLS failure', /certificate/],
         ['Rate limited', /limit to reset/],
         ['Rejected by destination', /size limit/],
+        ['Sender refused', /Use a From address/],
+        [
+          'Recipient refused',
+          /Check the recipient addresses and sending permissions|Connection lost before delivery\. Check the recipient list\./,
+        ],
+        ['Message refused', /size limit and content rules/],
         [
           'Destination server error',
           apprise
@@ -566,6 +733,7 @@ function checkReadback(stage, rows, steps, label, scenario) {
             : /service is running/,
         ],
         ['Delivery unconfirmed', /before retrying/],
+        ['Sent to some', /Send a test email to check for refused addresses/],
       ];
       // The retry badge and cause can occupy the same line. Chromium
       // leaves out the CSS gap in innerText.
@@ -577,7 +745,30 @@ function checkReadback(stage, rows, steps, label, scenario) {
     }
   }
 }
-module.exports = { checkHold, checkReadback };
+// A restart can leave only one saved response for two attempts. The
+// control, next incident and recovery must still show first-try success.
+function checkRestartRows(rows, scenario, filtered) {
+  const count = filtered ? 1 : 10;
+  assert.equal(rows.length, count * 3);
+  const targets = new Set();
+  for (const row of rows) {
+    assert.match(row, /^Sent\n/);
+    assert.doesNotMatch(row, /Open settings/);
+    const destination = row.split('\n')[1];
+    if (filtered) assert.equal(destination, 'Local slack');
+    const firing = row.includes('restart-target') && !row.includes('Resolved');
+    if (firing) targets.add(destination);
+    if (firing && scenario !== 'graceful' && destination !== 'Local control') {
+      assert.match(row, /\b2 attempts\b/);
+    } else {
+      assert.doesNotMatch(row, /\battempts?\b/);
+    }
+  }
+  assert.equal(targets.size, count);
+  if (!filtered) assert(targets.has('Local control'));
+}
+
+module.exports = { checkHold, checkReadback, checkRestartRows };
 if (require.main === module) {
   main().catch((err) => {
     console.error(err);

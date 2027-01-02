@@ -36,7 +36,10 @@ import { getMetricAlertPresentation } from '@/features/alerts/metricAlertPresent
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { TableCell, TableRow } from '@/components/shared/Table';
 import type { StatusIndicator } from '@/utils/status';
-import { resolveProxmoxUsageThresholds } from '@/utils/metricThresholds';
+import {
+  resolveProxmoxFilesystemDiskThresholds,
+  resolveProxmoxUsageThresholds,
+} from '@/utils/resourceThresholds';
 import { getResourceSourceHealth } from '@/utils/resourceSourceHealth';
 import { buildProxmoxNodeLabel, getProxmoxVeReadingIssue } from './proxmoxVeStaleSummary';
 import { getNodeExternalUrl } from '@/utils/nodes';
@@ -78,7 +81,7 @@ import {
   type WorkloadTableMetricHistoryRange,
 } from '@/components/Workloads/workloadMetricHistoryModel';
 import { formatTemperature, getTemperatureTextClass } from '@/utils/temperature';
-import type { Disk, Node as LegacyNode } from '@/types/api';
+import type { Alert, Disk, Node as LegacyNode } from '@/types/api';
 import { getDiskPercent, type Resource } from '@/types/resource';
 import { hasCurrentProxmoxUpdateEvidence } from '@/utils/proxmoxUpdateEvidence';
 import { getProxmoxNodeProblemRank } from './proxmoxNodeProblemRank';
@@ -169,12 +172,13 @@ function getNodeReadingState(node: Resource): NodeReadingState {
       variant: 'warning',
       label: failed ? 'API error' : agentOnline ? 'VE stale' : 'Stale',
       detail: failed ? 'Proxmox API error.' : 'Pulse has no recent Proxmox readings.',
-      keepReadings: node.status === 'online',
+      keepReadings: agentOnline || node.status === 'online',
       lastKnown: !agentOnline,
     };
   }
   if (node.status === 'degraded' || node.status === 'warning') {
-    return { label: 'Degraded', variant: 'warning' };
+    // Something is wrong with the node, but it still reports.
+    return { label: 'Degraded', variant: 'warning', keepReadings: true };
   }
   return { label: 'Online', variant: 'success' };
 }
@@ -590,15 +594,35 @@ export const ProxmoxNodesTable: Component<{
                 const temperature = () => node.temperature;
                 const alertResourceIds = () => hostOverrideIdCandidates(node);
                 const temperatureThresholds = () =>
-                  alertsActivation.getMetricThresholds('node', 'temperature', alertResourceIds());
+                  alertsActivation.getMetricThresholds(
+                    'node',
+                    'temperature',
+                    [node.proxmox?.sourceId, node.id].filter(Boolean) as string[],
+                  );
                 // The node's own temperature alert holds after the reading dips
                 // under its trigger; the cell keeps the alert's tone and says why
                 // instead of reading green beside a warning row.
-                const temperatureAlert = createMemo(() =>
-                  getAlertsForResource(alertResourceIds(), activeAlerts, alertsEnabled()).find(
-                    (alert) => alert.type === 'temperature',
-                  ),
-                );
+                const temperatureAlert = createMemo(() => {
+                  let best: Alert | undefined;
+                  for (const alert of getAlertsForResource(
+                    alertResourceIds(),
+                    activeAlerts,
+                    alertsEnabled(),
+                  )) {
+                    const type = alert.type.trim().toLowerCase();
+                    if (type !== 'temperature' && type !== 'requested-temperature') continue;
+                    if (!best || (best.acknowledged && !alert.acknowledged)) {
+                      best = alert;
+                    } else if (
+                      !alert.acknowledged &&
+                      best.level !== 'critical' &&
+                      alert.level === 'critical'
+                    ) {
+                      best = alert;
+                    }
+                  }
+                  return best;
+                });
                 const temperatureAlertSeverity = () => {
                   const alert = temperatureAlert();
                   if (!alert || alert.acknowledged) return null;
@@ -617,6 +641,13 @@ export const ProxmoxNodesTable: Component<{
                     node,
                     metric,
                     alertResourceIds(),
+                  );
+                const diskThresholds = (disk: Disk) =>
+                  resolveProxmoxFilesystemDiskThresholds(
+                    alertsActivation.config(),
+                    node,
+                    alertResourceIds(),
+                    disk,
                   );
                 const cpuPercent = () => getPlatformTableFiniteMetric(node.cpu?.current) ?? 0;
                 const hasCpuReading = () =>
@@ -901,7 +932,7 @@ export const ProxmoxNodesTable: Component<{
                                   disks={normalizeDiskArray(node.agent?.disks)}
                                   aggregateDisk={aggregateDisk()}
                                   formatAggregatePercent={formatNodeBarPercent}
-                                  thresholds={usageThresholds('disk')}
+                                  thresholds={diskThresholds}
                                 />
                               }
                             >
@@ -1044,7 +1075,7 @@ export const ProxmoxNodesTable: Component<{
                               alertsEnabled(),
                             )}
                             disks={normalizeDiskArray(node.agent?.disks)}
-                            diskThresholds={usageThresholds('disk')}
+                            diskThresholds={diskThresholds}
                             temperatureThresholds={temperatureThresholds()}
                           />
                         </InlineDetailTableRow>

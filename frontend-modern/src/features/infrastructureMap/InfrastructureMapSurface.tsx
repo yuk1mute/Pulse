@@ -72,6 +72,7 @@ import {
   useServerClockOffsetMs,
 } from '@/utils/relativeTimeClock';
 import type { StatusIndicatorVariant } from '@/utils/status';
+import { formatTemperature } from '@/utils/temperature';
 import { showError, showSuccess } from '@/utils/toast';
 import {
   MapInspectorBar,
@@ -128,6 +129,7 @@ import {
   MAP_HIT_ATTRIBUTE,
   MAP_INSPECT_ATTRIBUTE,
   MAP_PAGE_PALETTES,
+  MAP_PATROL_MARK,
   MAP_RINGS_ATTRIBUTE,
   renderMapLinkRings,
   renderMapNetworkRings,
@@ -367,7 +369,7 @@ const formatHitGpuSummary = (hit: MapHit): string => {
   return [
     `GPU: ${hit.gpuSummary}`,
     hit.gpuUtilPercent !== undefined ? `${Math.round(hit.gpuUtilPercent)}%` : '',
-    hit.gpuTempC !== undefined ? `${Math.round(hit.gpuTempC)}°C` : '',
+    hit.gpuTempC !== undefined ? formatTemperature(hit.gpuTempC) : '',
   ]
     .filter(Boolean)
     .join(' · ');
@@ -498,10 +500,10 @@ const buildHitInspectorSummary = (
   if (
     hit.temperatureC !== undefined &&
     hit.temperatureC >= 75 &&
-    !hasAnomalyMatching(/temp|°c|thermal|hot|overheat/i)
+    !hasAnomalyMatching(/temp|°[cf]|thermal|hot|overheat/i)
   ) {
     pushAnomaly(
-      `Temperature ${Math.round(hit.temperatureC)}°C`,
+      `Temperature ${formatTemperature(hit.temperatureC)}`,
       hit.temperatureC >= 85 ? 'danger' : 'warning',
     );
   }
@@ -535,7 +537,7 @@ const buildHitInspectorSummary = (
     hit.spiking ? 'Peak activity' : '',
     hit.cpu !== undefined ? `CPU ${Math.round(hit.cpu)}%` : '',
     formatMapMemory('Memory', hit),
-    hit.temperatureC !== undefined ? `${Math.round(hit.temperatureC)}°C` : '',
+    hit.temperatureC !== undefined ? formatTemperature(hit.temperatureC) : '',
     formatNetTelemetry(hit.netRxBytes, hit.netTxBytes),
     formatDiskTelemetry(hit.diskReadBytes, hit.diskWriteBytes),
     formatHitStoragePool(hit),
@@ -559,7 +561,7 @@ const buildHitInspectorSummary = (
     hit.diskSummary
       ? [
           `Disks: ${hit.diskSummary}`,
-          hit.diskMaxTempC !== undefined ? `max ${Math.round(hit.diskMaxTempC)}°C` : '',
+          hit.diskMaxTempC !== undefined ? `max ${formatTemperature(hit.diskMaxTempC)}` : '',
         ]
           .filter(Boolean)
           .join(' · ')
@@ -3253,6 +3255,15 @@ export function InfrastructureMapSurface(
                   />
                   Off
                 </li>
+                <Show when={body()?.hasPatrolAttention}>
+                  <li class="inline-flex items-center gap-1.5">
+                    <svg class="h-2.5 w-4 shrink-0" viewBox="0 0 16 10" aria-hidden="true">
+                      <rect {...MAP_PATROL_MARK.rect} />
+                      <path {...MAP_PATROL_MARK.path} />
+                    </svg>
+                    Patrol finding
+                  </li>
+                </Show>
                 <li>
                   CPU and memory: amber at 75%, red at 90%. These are load levels, not alert limits.
                 </li>

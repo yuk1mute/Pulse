@@ -4,6 +4,7 @@
 from fnmatch import fnmatchcase
 import json
 from pathlib import Path
+import re
 import unittest
 
 import yaml
@@ -107,7 +108,12 @@ class DependabotConfigTest(unittest.TestCase):
             {
                 "applies-to": "version-updates",
                 "patterns": ["*"],
-                "exclude-patterns": ["modernc.org/*", "github.com/crewjam/saml", "k8s.io/*"],
+                "exclude-patterns": [
+                    "modernc.org/*",
+                    "github.com/crewjam/saml",
+                    "github.com/russellhaering/goxmldsig",
+                    "k8s.io/*",
+                ],
                 "update-types": ["minor", "patch"],
             },
         )
@@ -123,7 +129,7 @@ class DependabotConfigTest(unittest.TestCase):
             groups["go-saml"],
             {
                 "applies-to": "version-updates",
-                "patterns": ["github.com/crewjam/saml"],
+                "patterns": ["github.com/crewjam/saml", "github.com/russellhaering/goxmldsig"],
                 "update-types": ["minor", "patch"],
             },
         )
@@ -151,7 +157,7 @@ class DependabotConfigTest(unittest.TestCase):
                 self.assertEqual(len({"directory", "directories"} & entry.keys()), 1)
                 self.assertNotIn("target-branch", entry)
                 self.assertIn("javascript", entry["labels"])
-                expected_limit = 2 if name == "ui" else 1
+                expected_limit = 3 if name == "ui" else 1
                 self.assertEqual(entry["open-pull-requests-limit"], expected_limit)
                 expected_groups = {
                     f"npm-{name}-minor-patch": {
@@ -168,15 +174,21 @@ class DependabotConfigTest(unittest.TestCase):
                     expected_groups["npm-ui-minor-patch"]["exclude-patterns"] = [
                         "solid-js",
                         "vite-plugin-solid",
+                        "marked",
                     ]
                     expected_groups["npm-ui-solid"] = {
                         "applies-to": "version-updates",
                         "patterns": ["solid-js", "vite-plugin-solid"],
                         "update-types": ["minor", "patch"],
                     }
+                    expected_groups["npm-ui-markdown"] = {
+                        "applies-to": "version-updates",
+                        "patterns": ["marked"],
+                        "update-types": ["minor", "patch"],
+                    }
                 self.assertEqual(entry["groups"], expected_groups)
 
-    def test_ui_solid_updates_stay_isolated_without_blocking_other_ui_patches(self) -> None:
+    def test_ui_isolated_updates_do_not_block_other_ui_patches(self) -> None:
         ui = next(entry for entry in self.npm_updates if update_directories(entry) == ["/frontend-modern"])
         groups = ui["groups"]
 
@@ -196,11 +208,13 @@ class DependabotConfigTest(unittest.TestCase):
         # PR 7026 bundled solid-js 1.9.17 -> 1.9.21 (raising its seroval range
         # to ~1.6.11 against the pinned seroval 1.7.3 override) and
         # vite-plugin-solid 2.11.14 -> 2.11.17 with 16 unrelated UI updates.
+        # PR 8043: marked 18.4.5 exceeded the vendor-ai size limit and held the
+        # typescript-eslint and jscpd updates.
         for dependency, expected in (
             ("solid-js", "npm-ui-solid"),
             ("vite-plugin-solid", "npm-ui-solid"),
             ("dompurify", "npm-ui-minor-patch"),
-            ("marked", "npm-ui-minor-patch"),
+            ("marked", "npm-ui-markdown"),
             ("tailwindcss", "npm-ui-minor-patch"),
             ("eslint", "npm-ui-minor-patch"),
             ("eslint-plugin-solid", "npm-ui-minor-patch"),
@@ -229,8 +243,27 @@ class DependabotConfigTest(unittest.TestCase):
                 "update-types": ["minor", "patch"],
             },
         )
-        # Separating review scope must not suppress updates or advisories.
-        self.assertEqual(gomod.get("ignore", []), [])
+        # Separating review scope must not suppress updates or advisories. The
+        # one exception is the Kubernetes minor line that needs Go 1.27, and it
+        # must go when go.mod gets there. Naming only a version-update type
+        # keeps its patches and security updates eligible.
+        go_line = tuple(
+            int(part)
+            for part in re.search(
+                r"^go (\d+)\.(\d+)", (ROOT / "go.mod").read_text(encoding="utf-8"), re.MULTILINE
+            ).groups()
+        )
+        self.assertEqual(
+            gomod.get("ignore", []),
+            [
+                {
+                    "dependency-name": "k8s.io/*",
+                    "update-types": ["version-update:semver-minor"],
+                }
+            ]
+            if go_line < (1, 27)
+            else [],
+        )
         self.assertEqual(
             set(groups),
             {"go-minor-patch", "go-kubernetes", "go-saml", "go-storage-runtime", "go-security"},
@@ -263,8 +296,11 @@ class DependabotConfigTest(unittest.TestCase):
             # PR 6974: the crewjam/saml v0.6.3 behaviour change failed the
             # internal/api SSO suite and held 17 unrelated module updates.
             ("github.com/crewjam/saml", "go-saml"),
+            # PR 8053: the SAML signature library was bundled with a metrics
+            # patch, under a title that named neither.
+            ("github.com/russellhaering/goxmldsig", "go-saml"),
+            ("github.com/shirou/gopsutil/v4", "go-minor-patch"),
             ("github.com/coreos/go-oidc/v3", "go-minor-patch"),
-            ("github.com/russellhaering/goxmldsig", "go-minor-patch"),
             # PR 7182: k8s.io/* v0.38.0 requires go 1.27.0, rewriting go.mod and
             # dropping toolchain go1.26.12 while stalling 14 Go 1.26-compatible
             # module updates.
@@ -321,7 +357,7 @@ class DependabotConfigTest(unittest.TestCase):
             **dict.fromkeys(("playwright", "playwright-core", "@playwright/test"), all_semver),
             **dict.fromkeys(
                 ("typescript", "eslint", "lucide-solid", "solid-js", "@solidjs/router",
-                 "vitest", "@vitest/coverage-v8", "jsdom", "vite"),
+                 "vitest", "@vitest/coverage-v8", "@testing-library/jest-dom", "jsdom", "vite"),
                 ["version-update:semver-major"],
             ),
         }

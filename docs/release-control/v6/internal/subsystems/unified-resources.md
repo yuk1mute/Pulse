@@ -2666,11 +2666,12 @@ the complete guest identity and job context are available through an explicit
 detail disclosure rather than hover-only title text. Compact status, route,
 last-sync, and next-sync values must remain fully visible in the scanning row.
 The same disclosure stays available at every container width and leads with
-the job's complete error text: the scanning row keeps the error on one
-truncated line, and the narrower layouts drop the error, schedule, duration,
-and failure columns, so the reason a job failed must never depend on the
-column being present or wide enough. Replication search matches that error
-text.
+the job's complete error text. Wide tables keep the error on one truncated
+line in its own column. Narrower layouts drop the error and schedule columns,
+and the phone projection also drops job, duration and failures, so the scanning
+row shows the error under the guest identity instead, clamped to three lines.
+The reason a job failed must never depend on the column being present or wide
+enough. Replication search matches that error text.
 `ProxmoxCephTable` and `ProxmoxMailGatewayTable` size every visible column
 through `getPlatformTableWeightedColumnWidthStyle` above their phone
 projections. A fixed-layout table that sizes only its always-on columns leaves
@@ -3838,8 +3839,10 @@ Below the charts, the resource and Docker host Overviews read their
 inventory as unified-resource facts: `useResourceSummarySections` and
 `getResourceDrawerFacts` (`ResourceDetailSummary.tsx`) take Compose labels,
 image, agent CPU count, `memory`/`disk` used and total, and the primary
-address from the resource itself, state used amounts only for an online or
-running resource whose memory observation (if any) is current, and lift an
+address from the resource itself, state used amounts only for a resource that
+is online, running or in warning and whose reading the charts beside them also
+treat as current (`getResourceMetricsHistoryCurrentMetrics`; the Docker host
+drawer's `liveReadingsWithheld`), and lift an
 offline resource's state with its `lastSeen`. A row an open alert of the
 resource's own already states (`getAlertStatedRowLabels`) stays in Details.
 The drawer header's status dot for an `app-container` uses the container
@@ -9356,6 +9359,12 @@ pass and manual links both apply that function:
   in the priority order `chooseStatus` uses at merge time. The highest-priority
   verdict wins (agent, then Proxmox or vSphere, then Docker, then the rest), and
   the best of equal ones. A quiet source drops out of that decision.
+- One verdict yields: a machine its agent calls `online` reads `warning` while its
+  cluster's current report calls the node not ready (`statusWithNodeReadiness`, at
+  merge time and in the stale pass). The node carries a `kubernetes_node_not_ready`
+  incident with or without an agent. `K8sData.Ready` is a pointer set only on nodes,
+  so the API sends `ready: false` instead of leaving it out, and other Kubernetes
+  resources send nothing.
 - Once every source is quiet, an `offline` verdict survives and any other
   verdict reads `warning`. The best of those wins.
 - A current facet sighting carries no verdict (the PBS host-agent association).
@@ -11868,7 +11877,10 @@ no caller builds its own. Verified by
 ### Patrol is visible on the pages people already use (23 December 2026)
 
 The strip, the Map marks and the Patrol list match instructions to resources by
-canonical resource ID. No resource projection or identity rule changes.
+canonical resource ID. Only a Patrol warning on a tile or one of its members
+draws the Patrol badge. A resource health warning alone does not. The legend
+uses the drawing's `hasPatrolAttention` flag, so a finding outside the current
+view cannot add the key. Routine results stay in the inspector and accessible name.
 
 ### Patrol reads the apps people run (23 December 2026)
 
@@ -12319,3 +12331,7 @@ preserve `storage.consumerIds`, and `toPool` in `infrastructureMapModel.ts` buil
 from cleaned, deduplicated non-self entries in `storage.consumerIds`, falling back to `storage.topConsumers`
 only when `storage.consumerIds` is absent or contains no usable IDs. Proof:
 `infrastructureMapModel.test.ts` and `useUnifiedResources.test.ts`.
+
+Proxmox guests join pools by the volumes behind their disks. A container names them in `ProxmoxData.Disks`;
+a VM names them in `ProxmoxData.DiskVolumes`, because its `Disks` are the filesystems its guest agent reports.
+`DiskVolumes` is internal (`json:"-"`) and each native VM observation replaces it. Proof: `storage_consumers_test.go`.

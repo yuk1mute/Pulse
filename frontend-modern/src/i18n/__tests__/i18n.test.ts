@@ -163,6 +163,24 @@ describe('i18n foundation', () => {
     expect(new Set(messages).size).toBe(messages.length);
   });
 
+  it('keeps the omitted event and selection counts in every timeline filter summary', () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const event = t('alerts.timeline.event.alertFired', undefined, locale);
+      expect(t('alerts.timeline.quickFilter.except', { event }, locale)).toContain(event);
+      const count = t('alerts.timeline.quickFilter.count', { selected: 3, total: 10 }, locale);
+      expect(count).toMatch(/3.*10/);
+      if (locale !== 'en') {
+        for (const key of [
+          'alerts.timeline.filterEmpty',
+          'alerts.timeline.filterGroup',
+          'alerts.timeline.showAll',
+        ] as const) {
+          expect(t(key, undefined, locale)).not.toBe(t(key, undefined, 'en'));
+        }
+      }
+    }
+  });
+
   it('localizes the alert snooze lifecycle across every supported locale', () => {
     expect(t('alerts.overview.action.snooze', undefined, 'en')).toBe('Snooze');
     expect(t('alerts.overview.action.snooze', undefined, 'de')).toBe('Zurückstellen');
@@ -172,7 +190,11 @@ describe('i18n foundation', () => {
     expect(t('alerts.overview.action.snooze', undefined, 'fr')).toBe('Reporter');
     expect(t('alerts.overview.action.resume', undefined, 'fr')).toBe('Reprendre');
     for (const locale of SUPPORTED_LOCALES) {
-      expect(t('alerts.overview.snooze.description', undefined, locale)).toBeTruthy();
+      const description = t('alerts.overview.snooze.description', undefined, locale);
+      expect(description).toBeTruthy();
+      if (locale !== 'en') {
+        expect(description).not.toBe(t('alerts.overview.snooze.description', undefined, 'en'));
+      }
       expect(t('alerts.timeline.event.alertSnoozed', undefined, locale)).toBeTruthy();
       expect(t('alerts.timeline.event.alertUnsnoozed', undefined, locale)).toBeTruthy();
     }
@@ -220,7 +242,16 @@ describe('i18n foundation', () => {
     expect(t('alerts.overview.group.linkedSignal', { count: 1 }, 'fr')).toBe('+1 signal lié');
     for (const locale of SUPPORTED_LOCALES) {
       expect(t('alerts.overview.group.linkedSignals', { count: 2 }, locale)).toBeTruthy();
-      expect(t('alerts.overview.group.acknowledge', { count: 3 }, locale)).toBeTruthy();
+      const group = t('alerts.overview.group.acknowledge', { count: 3 }, locale);
+      expect(group).toContain('3');
+      const partial = t(
+        'alerts.overview.notification.bulkPartial',
+        { acknowledged: 5, failed: 2 },
+        locale,
+      );
+      expect(partial).toContain('5');
+      expect(partial).toContain('2');
+      expect(group).not.toBe(t('alerts.overview.action.acknowledgeAll', { count: 3 }, locale));
       expect(t('alerts.overview.synthesis.title.supported', undefined, locale)).toBeTruthy();
       expect(t('alerts.overview.synthesis.title.observationSet', undefined, locale)).toBeTruthy();
       expect(

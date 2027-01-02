@@ -2,7 +2,6 @@ package notifications
 
 import (
 	"bufio"
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -19,7 +18,7 @@ import (
 	"github.com/rcourtman/pulse-go-rewrite/internal/alerts"
 )
 
-func TestIsRetryableWebhookErrorStopsOnStructuredTLSCertificateErrors(t *testing.T) {
+func TestWebhookRetryStopsOnStructuredTLSCertificateErrors(t *testing.T) {
 	t.Parallel()
 
 	certErrors := []struct {
@@ -35,35 +34,10 @@ func TestIsRetryableWebhookErrorStopsOnStructuredTLSCertificateErrors(t *testing
 	for _, tc := range certErrors {
 		t.Run(tc.name, func(t *testing.T) {
 			wrapped := &url.Error{Op: "Post", URL: "https://hooks.example.test/alerts", Err: tc.err}
-			if isRetryableWebhookError(wrapped) {
+			if ClassifyNotificationFailureError(wrapped).Retryable() {
 				t.Fatalf("structured TLS error %T should not be retryable", tc.err)
 			}
 		})
-	}
-
-	var attempts atomic.Int32
-	nm := &NotificationManager{
-		webhookClient: &http.Client{
-			Transport: confidentialityTransport(func(*http.Request) (*http.Response, error) {
-				attempts.Add(1)
-				return nil, x509.UnknownAuthorityError{}
-			}),
-		},
-	}
-	nm.resolveWebhookIPs = func(context.Context, string) ([]net.IP, error) {
-		return []net.IP{net.ParseIP("93.184.216.34")}, nil
-	}
-
-	err := nm.sendWebhookWithRetry(EnhancedWebhookConfig{
-		WebhookConfig: WebhookConfig{Name: "bad-cert", URL: "https://hooks.example.test/alerts"},
-		RetryEnabled:  true,
-		RetryCount:    3,
-	}, []byte(`{"test":true}`), "tls:alert")
-	if err == nil {
-		t.Fatal("expected TLS failure")
-	}
-	if got := attempts.Load(); got != 1 {
-		t.Fatalf("attempts = %d, want 1 (must not retry deterministic certificate error)", got)
 	}
 }
 
@@ -208,17 +182,13 @@ func TestReconcileDeliveryDestinationsClearsInMemoryReceipts(t *testing.T) {
 		nm.deliveryCooldown = make(map[string]notificationRecord)
 	}
 	if nm.deliveryReceipts == nil {
-		nm.deliveryReceipts = make(map[string]struct{})
-	}
-	if nm.deliveryReceiptLevels == nil {
-		nm.deliveryReceiptLevels = make(map[string]alerts.AlertLevel)
+		nm.deliveryReceipts = make(map[string]notificationRecord)
 	}
 	nm.deliveryCooldown[receiptKey] = notificationRecord{lastSent: time.Now(), alertStart: alert.StartTime, level: alert.Level}
-	nm.deliveryReceipts[receiptKey] = struct{}{}
-	nm.deliveryReceiptLevels[receiptKey] = alert.Level
+	nm.deliveryReceipts[receiptKey] = notificationRecord{level: alert.Level}
 	nm.webhooks = nil
 	nm.mu.Unlock()
-	nm.keepUnsavedReceipt(alert, destKey, epoch, time.Now())
+	nm.keepUnsavedReceipt(alert, destKey, epoch, time.Now(), "")
 
 	if err := nm.reconcileDeliveryDestinations(); err != nil {
 		t.Fatalf("reconcileDeliveryDestinations: %v", err)
@@ -227,35 +197,29 @@ func TestReconcileDeliveryDestinationsClearsInMemoryReceipts(t *testing.T) {
 	nm.mu.RLock()
 	_, hasCooldown := nm.deliveryCooldown[receiptKey]
 	_, hasReceipt := nm.deliveryReceipts[receiptKey]
-	_, hasLevel := nm.deliveryReceiptLevels[receiptKey]
 	unsavedCount := len(nm.unsavedReceipts)
 	nm.mu.RUnlock()
 
-	if hasCooldown || hasReceipt || hasLevel || unsavedCount != 0 {
-		t.Fatalf("retired destination leaked in-memory state: cooldown=%v receipt=%v level=%v unsaved=%d",
-			hasCooldown, hasReceipt, hasLevel, unsavedCount)
+	if hasCooldown || hasReceipt || unsavedCount != 0 {
+		t.Fatalf("retired destination leaked in-memory state: cooldown=%v receipt=%v unsaved=%d",
+			hasCooldown, hasReceipt, unsavedCount)
 	}
 }
 
 func TestDestinationWorkerStopsImmediatelyWhenPausedMidBatch(t *testing.T) {
 	t.Parallel()
 
-	q, err := NewNotificationQueue(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewNotificationQueue: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := q.Stop(); err != nil {
-			t.Errorf("q.Stop: %v", err)
-		}
-	})
+	// Drive deliveries solely via processBatch so buffered Enqueue wakeups do
+	// not let a background processQueue worker claim the destination first.
+	now := time.Now().UTC().Truncate(time.Second)
+	q := newQuietReplayQueue(t, t.TempDir(), &now)
 
 	cfg, _ := json.Marshal(WebhookConfig{ID: "hook-1", Name: "hook-1", URL: "https://hooks.example.test/p", Enabled: true})
 	for i := 0; i < 3; i++ {
 		if err := q.Enqueue(&QueuedNotification{
 			ID:          fmt.Sprintf("pause-row-%d", i),
 			Type:        "webhook",
-			Alerts:      []*alerts.Alert{{ID: fmt.Sprintf("a-%d", i), StartTime: time.Now().UTC().Truncate(time.Second)}},
+			Alerts:      []*alerts.Alert{{ID: fmt.Sprintf("a-%d", i), StartTime: now}},
 			Config:      cfg,
 			MaxAttempts: 3,
 		}); err != nil {

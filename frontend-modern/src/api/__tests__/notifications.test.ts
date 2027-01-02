@@ -56,6 +56,44 @@ describe('NotificationsAPI', () => {
     );
   });
 
+  it('keeps only a recorded connection issue on the affected rehearsal attempt', async () => {
+    const outcome = {
+      status: 'deferred',
+      reason: 'retry',
+      message: 'Waiting',
+      attempts: 1,
+      failureClass: 'connectivity',
+      connectionIssue: 'dns',
+    };
+    apiFetchJSONMock.mockResolvedValueOnce({
+      id: 'run',
+      createdAt: '2026-11-16T12:00:00Z',
+      level: 'warning',
+      tags: [],
+      policy: { ...outcome, status: 'passed' },
+      destinations: [
+        {
+          id: 'ops',
+          name: 'Ops',
+          firing: outcome,
+          recovery: { ...outcome, connectionIssue: 'unrecognized' },
+        },
+        {
+          id: 'mail',
+          name: 'Email',
+          firing: { ...outcome, failureClass: 'authentication' },
+          recovery: { ...outcome, attempts: 0 },
+        },
+      ],
+    });
+    const run = await NotificationsAPI.getRehearsal('run');
+    expect(run.policy.connectionIssue).toBeUndefined();
+    expect(run.destinations[0].firing.connectionIssue).toBe('dns');
+    expect(run.destinations[0].recovery.connectionIssue).toBeUndefined();
+    expect(run.destinations[1].firing.connectionIssue).toBeUndefined();
+    expect(run.destinations[1].recovery.connectionIssue).toBeUndefined();
+  });
+
   it('refuses malformed rehearsal evidence instead of hiding a failed destination', async () => {
     const outcome = {
       status: 'failed',
@@ -529,6 +567,132 @@ describe('NotificationsAPI', () => {
     );
     expect(log.entries[1].failureClass).toBeUndefined();
     expect(log.entries[1].followUp).toBeUndefined();
+  });
+
+  it('keeps the refused recipient when a connection ends before the message', async () => {
+    const entry = {
+      notificationId: 'first',
+      type: 'email_resolved',
+      outcome: 'retry',
+      failureClass: 'connectivity',
+      connectionIssue: 'interrupted',
+      success: false,
+      emailRefusal: 'recipient',
+      timestamp: '2026-08-20T12:00:00Z',
+    };
+    apiFetchJSONMock.mockResolvedValueOnce({
+      entries: [
+        entry,
+        { ...entry, type: 'webhook' },
+        { ...entry, emailRefusal: 'message' },
+        { ...entry, emailRefusal: undefined },
+      ],
+    });
+    const log = await NotificationsAPI.getDeliveryLog();
+    expect(log.entries[0].connectionIssue).toBe('interrupted');
+    expect(log.entries.map((item) => item.emailRefusal)).toEqual([
+      'recipient',
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
+  it('accepts a refusal only on a rejected email attempt', async () => {
+    const row = {
+      notificationId: 'first',
+      type: 'email',
+      outcome: 'dead_letter',
+      failureClass: 'rejected',
+      success: false,
+      emailRefusal: 'sender',
+      timestamp: '2026-08-20T12:00:00Z',
+    };
+    apiFetchJSONMock.mockResolvedValueOnce({
+      entries: [
+        row,
+        { ...row, type: 'email_resolved', emailRefusal: 'recipient' },
+        { ...row, type: 'webhook' },
+        { ...row, failureClass: 'authentication' },
+        { ...row, emailRefusal: 'private response' },
+        { ...row, emailRefusal: ['message'] },
+        { ...row, outcome: 'sent', success: true },
+      ],
+    });
+    const log = await NotificationsAPI.getDeliveryLog();
+    expect(log.entries.map((entry) => entry.emailRefusal)).toEqual([
+      'sender',
+      'recipient',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+
+    const outcome = {
+      status: 'failed',
+      reason: 'delivery_failed',
+      message: 'Refused',
+      attempts: 1,
+      failureClass: 'rejected',
+      emailRefusal: 'message',
+    };
+    apiFetchJSONMock.mockResolvedValueOnce({
+      id: 'run',
+      createdAt: row.timestamp,
+      level: 'warning',
+      tags: [],
+      policy: { ...outcome, status: 'passed' },
+      destinations: [
+        {
+          id: 'mail',
+          name: 'Email',
+          firing: outcome,
+          recovery: { ...outcome, reason: 'some_recipients_refused' },
+        },
+      ],
+    });
+    const run = await NotificationsAPI.getRehearsal('run');
+    expect(run.policy.emailRefusal).toBeUndefined();
+    expect(run.destinations[0].firing.emailRefusal).toBe('message');
+    expect(run.destinations[0].recovery.emailRefusal).toBeUndefined();
+  });
+
+  it('keeps only known connection issues on failed connection attempts', async () => {
+    const row = {
+      notificationId: 'first',
+      type: 'webhook',
+      outcome: 'retry',
+      failureClass: 'connectivity',
+      success: false,
+      connectionIssue: 'dns',
+      timestamp: '2026-08-20T12:00:00Z',
+    };
+    apiFetchJSONMock.mockResolvedValueOnce({
+      entries: [
+        row,
+        { ...row, connectionIssue: 'refused' },
+        { ...row, connectionIssue: 'timeout' },
+        { ...row, connectionIssue: 'interrupted' },
+        { ...row, connectionIssue: 'private response' },
+        { ...row, connectionIssue: ['timeout'] },
+        { ...row, failureClass: 'rate_limited' },
+        { ...row, success: true, outcome: 'sent' },
+      ],
+    });
+
+    const log = await NotificationsAPI.getDeliveryLog();
+    expect(log.entries.map((entry) => entry.connectionIssue)).toEqual([
+      'dns',
+      'refused',
+      'timeout',
+      'interrupted',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
   });
 
   it('requests the delivery log without a limit query when none is given', async () => {
